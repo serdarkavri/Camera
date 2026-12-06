@@ -91,7 +91,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz9C"
+        private const val TAG = "M3eHardwareFaz9D"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -414,12 +414,14 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     private fun openProSettingsSheet() {
         performHaptic(settingsGearBtn, strong = false)
+        val hadProStream = (imageAnalysis != null && !isVideoMode)
         M3eSettingsSheet.show(this, settings) { requiresRebind ->
             loadFromSettingsStore()
             M3eTheme.enableHighRefreshRate(this, settings.highRefresh120Hz)
             viewfinderOverlay.applySettings(settings)
             updateHorizonSensorState()
-            if (requiresRebind) {
+            val needProStream = settings.hasActiveVisualProTools()
+            if (requiresRebind || (!isVideoMode && hadProStream != needProStream)) {
                 bindCurrentMode()
             } else {
                 syncHardwareCapabilities()
@@ -665,9 +667,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 val chars = cm.getCameraCharacteristics(id)
                 if (chars.get(CameraCharacteristics.LENS_FACING) != targetFacing) continue
                 val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: continue
+                // Loş iç mekanda sensörün düşük ISO için enstantaneyi uzatabilmesi adına adaptif alt sınır (10..60 veya 15..60)
+                ranges.firstOrNull { it.lower in 10..24 && it.upper >= 60 }?.let { return it }
+                ranges.firstOrNull { it.lower in 10..24 && it.upper == 30 }?.let { return it }
                 ranges.firstOrNull { it.lower == 30 && it.upper >= 60 }?.let { return it }
-                ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
-                return ranges.filter { it.upper >= 30 }.maxByOrNull { it.lower * 100 + it.upper }
+                return ranges.filter { it.upper >= 30 }.minByOrNull { it.lower }
             }
             null
         } catch (_: Exception) {
@@ -1036,14 +1040,23 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 imageCapture = capBuilder.build()
-                val analyzer = buildLowLightAnalyzer()
-                imageAnalysis = analyzer
-
-                camera = try {
-                    provider.bindToLifecycle(this, finalSelector, preview, imageCapture, analyzer)
-                } catch (_: Exception) {
+                val needLiveOverlayStream = settings.hasActiveVisualProTools()
+                if (needLiveOverlayStream) {
+                    val analyzer = buildLowLightAnalyzer()
+                    imageAnalysis = analyzer
+                    camera = try {
+                        provider.bindToLifecycle(this, finalSelector, preview, imageCapture, analyzer)
+                    } catch (_: Exception) {
+                        imageAnalysis = null
+                        provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
+                    }
+                } else {
+                    // KRİTİK: 2-akışlı (Preview + ImageCapture) saf bağlama, S25 Ultra ProVisual HAL'ın
+                    // tam kalite donanım MFNR + HDR motorunu düşürmeden en yüksek netlikte çalıştırır!
                     imageAnalysis = null
-                    provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
+                    isLowLightScene = false
+                    isHighFlareScene = false
+                    camera = provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
                 }
             }
 
@@ -1090,7 +1103,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
             selectedZoom >= 1.8f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Füzyon"
             resolutionTier == ResolutionTier.MP_50 && settings.rust50MpNaturalEnabled -> "50MP • Rust Doğal Doku"
-            else -> "Fotoğraf • ${resolutionTier.label} Hibrit"
+            else -> "Fotoğraf • ${resolutionTier.label} ProVisual"
         }
         statusText.text = engineTag
     }
@@ -1422,20 +1435,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
-        if (lensFacing == CameraSelector.LENS_FACING_BACK && settings.autoLowLightProtection && isLowLightScene && resolutionTier == ResolutionTier.MP_12 && RustComputationalBridge.isNativeReady) {
-            captureRustMultiFrameFusion(
-                evSchedule = listOf(-0.2f, -0.2f, -0.2f),
-                rustMode = RustComputationalBridge.MODE_NIGHT_HDR,
-                prefix = "S25U_LOWLIGHT",
-                uiTitle = "Düşük Işık Net",
-                useGyroWait = false,
-                useSelfieLight = false
-            )
-            return
-        }
-
+        // Yalnızca özel DR profili (Geniş HDR / Sinematik) veya 50MP Rust Doğal Doku seçiliyse
+        // Rust tek-kare geçişi uygula; varsayılan Doğal 1x 12MP'de 2-akışlı S25 Ultra ProVisual HAL
+        // çıktısını çift JPEG kaybı ve yumuşatma olmadan doğrudan cam gibi kaydet!
+        val runRustCustomDr = (resolutionTier == ResolutionTier.MP_12 && settings.dynamicRangeProfile != RustComputationalBridge.DR_NATURAL)
         val runRustNatural50Mp = (resolutionTier == ResolutionTier.MP_50 && settings.rust50MpNaturalEnabled)
-        if ((resolutionTier == ResolutionTier.MP_12 || runRustNatural50Mp) && RustComputationalBridge.isNativeReady) {
+        if ((runRustCustomDr || runRustNatural50Mp) && RustComputationalBridge.isNativeReady) {
             isCapturingPhoto = true
             shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
             shutterRing.startProcessingSpin()

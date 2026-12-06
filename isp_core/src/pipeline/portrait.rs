@@ -539,12 +539,12 @@ pub fn enhance_dynamic_range_pro(
                         }
                     }
 
-                    let dr_gain = if yv < 0.008 {
-                        0.95
-                    } else if local_y < 0.22 {
-                        1.0 + shadow_amt * s * ((0.22 - local_y) / 0.22)
-                    } else if local_y > 0.52 {
-                        1.0 - hi_tame_amt * s * ((local_y - 0.52) / 0.48).clamp(0.0, 1.0)
+                    let dr_gain = if yv < 0.006 {
+                        0.96
+                    } else if local_y < 0.18 {
+                        1.0 + shadow_amt * 0.75 * s * ((0.18 - local_y) / 0.18)
+                    } else if local_y > 0.68 {
+                        1.0 - hi_tame_amt * 0.65 * s * ((local_y - 0.68) / 0.32).clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
@@ -607,20 +607,19 @@ pub fn enhance_dynamic_range_pro(
                 let smooth_y = acc_y / w_sum;
                 let detail = yc - smooth_y;
 
+                // İnce saç, sakal, gözenek ve kumaş dokularını ASLA bulandırma!
                 let out_y = if is_high_res {
-                    // 50MP Doğal Doku: aşırı yapay kenar halelerini (abs > 14) hafifçe törpüle,
-                    // ince gerçek dokuları (3..12) doğal koru!
-                    if detail.abs() > 14.0 {
-                        (yc - detail * 0.18).clamp(0.0, 255.0)
-                    } else if detail.abs() < 2.5 {
-                        (yc * 0.72 + smooth_y * 0.28).clamp(0.0, 255.0)
+                    if detail.abs() > 16.0 {
+                        (yc - detail * 0.14).clamp(0.0, 255.0)
+                    } else if detail.abs() > 2.2 {
+                        (yc + detail * 0.16 * s).clamp(0.0, 255.0)
                     } else {
-                        (yc + detail * 0.12 * s).clamp(0.0, 255.0)
+                        yc
                     }
-                } else if detail.abs() > 3.6 {
-                    (yc + (detail * 0.40 * s).clamp(-15.0, 15.0)).clamp(0.0, 255.0)
+                } else if detail.abs() > 2.4 {
+                    (yc + (detail * 0.34 * s).clamp(-14.0, 14.0)).clamp(0.0, 255.0)
                 } else {
-                    (yc * 0.70 + smooth_y * 0.30).clamp(0.0, 255.0)
+                    yc
                 };
 
                 let diff_y = out_y - yc;

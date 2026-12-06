@@ -594,10 +594,10 @@ impl NightSession {
             // 7. Mod bazlı doğal dinamik aralık & parlama korumalı ton eşleme
             //    (mode 0: Gece, mode 1: HDR, mode 2: Telefoto, mode 3: Selfie Gece)
             let (shadow_lift, hi_compress, sky_floor, detail_gain) = match mode {
-                0 => (0.38f32, 0.72f32, 0.010f32, 0.34f32), // Gece: gölge aç + parlama koru + cam gibi
-                1 => (0.34f32, 0.92f32, 0.004f32, 0.28f32), // HDR+
-                3 => (0.22f32, 0.55f32, 0.008f32, 0.20f32), // Selfie Gece: doğal cilt + yumuşak omuz
-                _ => (0.16f32, 0.60f32, 0.005f32, 0.30f32), // Telefoto
+                0 => (0.34f32, 0.52f32, 0.010f32, 0.40f32), // Gece: canlı kontrast + gölge aç + sıfır sis
+                1 => (0.30f32, 0.72f32, 0.004f32, 0.32f32), // HDR+
+                3 => (0.18f32, 0.38f32, 0.008f32, 0.26f32), // Selfie Gece: net cilt + doğal kontrast
+                _ => (0.12f32, 0.42f32, 0.005f32, 0.36f32), // Telefoto
             };
 
             let mut mapped_rgb = vec![0u8; pixels * 3];
@@ -754,16 +754,14 @@ impl NightSession {
                         let detail = y_c - smooth_y;
 
                         let sharp_y = if mode == 3 && skin_w > 0.35 {
-                            // Selfie Gece cilt bölgesi: gerçek kenarları (göz/kaş/sakal) koru, düz cilt gürültüsünü pürüzsüzleştir
-                            if detail.abs() > 4.2 {
-                                (y_c + (detail * 0.22).clamp(-12.0, 12.0)).clamp(0.0, 255.0)
+                            // Selfie Gece: göz, kaş, sakal ve doğal gözenek dokusunu koru; aşırı suluboya yapma
+                            if detail.abs() > 3.0 {
+                                (y_c + (detail * 0.28).clamp(-12.0, 12.0)).clamp(0.0, 255.0)
                             } else {
-                                (y_c * 0.58 + smooth_y * 0.42).clamp(0.0, 255.0)
+                                (y_c * 0.86 + smooth_y * 0.14).clamp(0.0, 255.0)
                             }
-                        } else if detail.abs() > 3.6 && y_c > 12.0 {
+                        } else if detail.abs() > 2.5 && y_c > 12.0 {
                             (y_c + (detail * detail_gain).clamp(-16.0, 16.0)).clamp(0.0, 255.0)
-                        } else if detail.abs() < 2.4 {
-                            (y_c * 0.76 + smooth_y * 0.24).clamp(0.0, 255.0)
                         } else {
                             y_c
                         };
