@@ -346,4 +346,30 @@ class Camera2RawCaptureController(
             Log.w(TAG, "Oturum kapatma uyarisi: ${e.message}")
         }
     }
+
+    /**
+     * 3 ardışık RAW_SENSOR karesini 16-bit piksel düzeyinde ortalayarak
+     * sensör gürültüsünü düşürür ve detay keskinliğini artırır.
+     */
+    private fun averageRawPlanes(planes: List<ByteArray>): ByteArray {
+        if (planes.size == 1) return planes[0]
+        val base = planes[0]
+        val out = ByteArray(base.size)
+        val count = planes.size
+        var i = 0
+        while (i + 1 < base.size) {
+            var sum = 0
+            for (p in planes) {
+                val lo = p[i].toInt() and 0xFF
+                val hi = p[i + 1].toInt() and 0xFF
+                sum += (hi shl 8) or lo
+            }
+            val avg = (sum / count) and 0xFFFF
+            out[i] = (avg and 0xFF).toByte()
+            out[i + 1] = ((avg ushr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return out
+    }
+
 }
