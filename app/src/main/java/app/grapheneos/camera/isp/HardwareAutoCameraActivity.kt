@@ -902,10 +902,10 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             progress = 10,
             activeColor = M3eTheme.PRIMARY_CONTAINER
         ) { progress, fromUser ->
-            if (!fromUser) return@createAlignedSliderRow
-            val cam = camera ?: return@createAlignedSliderRow
+            if (!fromUser) return
+            val cam = camera ?: return
             val state = cam.cameraInfo.exposureState
-            if (!state.isExposureCompensationSupported) return@createAlignedSliderRow
+            if (!state.isExposureCompensationSupported) return
             val idx = state.exposureCompensationRange.lower + progress
             cam.cameraControl.setExposureCompensationIndex(idx)
             val evVal = idx * state.exposureCompensationStep.toFloat()
