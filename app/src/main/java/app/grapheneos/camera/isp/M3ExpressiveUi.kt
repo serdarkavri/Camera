@@ -445,8 +445,9 @@ object M3eIcons {
                 val sw = w * 0.09f
                 val p = strokePaint(sw)
                 canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.40f, p)
+                val iconColor = color
                 val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    this.color = this@VectorIcon.color
+                    this.color = iconColor
                     textSize = h * 0.54f
                     typeface = Typeface.DEFAULT_BOLD
                     textAlign = Paint.Align.CENTER
