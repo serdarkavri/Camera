@@ -9,9 +9,6 @@ fn skin_confidence(cb: f32, cr: f32) -> f32 {
     (-dist2 * 0.85).exp().clamp(0.0, 1.0)
 }
 
-/// İki Aşamalı Çok Ölçekli YCbCr Gürültü Giderme ve Kenar Koruma:
-/// 1) Geniş yarıçaplı Chroma (Cb/Cr) temizliği -> Gölgelerdeki renkli kumlanma ve lekeleri tamamen siler.
-/// 2) Kenar korumalı Luma (Y) temizliği + Ten maskesi -> Detayları jilet gibi korurken sensör grenini temizler.
 pub fn denoise_ycbcr_edge_preserving(
     rgb: &mut [RgbPixel],
     width: usize,
@@ -45,9 +42,9 @@ pub fn denoise_ycbcr_edge_preserving(
     let mut cb_denoised = cb_plane.clone();
     let mut cr_denoised = cr_plane.clone();
 
-    let s = strength.clamp(0.10, 1.0);
-    let base_sigma_luma = 0.024 * s;
-    let base_sigma_chroma = 0.135 * s.max(0.30);
+    let s = strength.clamp(0.05, 1.0);
+    let base_sigma_luma = 0.013 * s;
+    let base_sigma_chroma = 0.145 * s.max(0.32);
 
     y_denoised
         .par_chunks_mut(width)
@@ -65,10 +62,10 @@ pub fn denoise_ycbcr_edge_preserving(
                 let ccr = cr_plane[c_idx];
 
                 let skin_w = skin_confidence(ccb, ccr);
-                let shadow_w = ((0.24 - cy).max(0.0) / 0.24).clamp(0.0, 1.0);
+                let shadow_w = ((0.20 - cy).max(0.0) / 0.20).clamp(0.0, 1.0);
 
-                // 1. Aşama: Geniş 7x7 (adım 2) Chroma (Cb/Cr) temizliği (renk lekelerini tamamen yok eder)
-                let sigma_c = base_sigma_chroma * (1.0 + shadow_w * 1.15);
+                // 1. Asama: Genis 7x7 Chroma (Cb/Cr) temizligi (renk kumlanmasini netligi bozmadan siler)
+                let sigma_c = base_sigma_chroma * (1.0 + shadow_w * 1.10);
                 let inv_2_sc2 = 1.0 / (2.0 * sigma_c * sigma_c + 1e-7);
 
                 let mut wc_sum = 0.0f32;
@@ -89,8 +86,7 @@ pub fn denoise_ycbcr_edge_preserving(
                         let dy = ny_val - cy;
                         let dcb = ncb_val - ccb;
                         let dcr = ncr_val - ccr;
-                        // Parlaklık sınırlarını koru (renk taşmasını önle)
-                        let dist2 = dy * dy * 3.5 + dcb * dcb + dcr * dcr;
+                        let dist2 = dy * dy * 3.8 + dcb * dcb + dcr * dcr;
                         let spatial = 1.0 / (1.0 + 0.18 * ((kx * kx + ky * ky) as f32));
                         let wc = spatial * (-dist2 * inv_2_sc2).exp();
 
@@ -100,27 +96,24 @@ pub fn denoise_ycbcr_edge_preserving(
                     }
                 }
 
-                // 2. Aşama: 5x5 Kenar Korumalı Luma (Y) gürültü temizliği
-                let sigma_y = base_sigma_luma * (1.0 + skin_w * 0.85 + shadow_w * 0.95);
+                // 2. Asama: Kenar koruyucu 3x3 Luma filtresi
+                let sigma_y = base_sigma_luma * (1.0 + shadow_w * 0.45);
                 let inv_2_sy2 = 1.0 / (2.0 * sigma_y * sigma_y + 1e-7);
 
                 let mut wy_sum = 0.0f32;
                 let mut acc_y = 0.0f32;
 
-                for ky in -2isize..=2 {
+                for ky in -1isize..=1 {
                     let ny = (y as isize + ky) as usize;
                     let row_off = ny * width;
-                    for kx in -2isize..=2 {
+                    for kx in -1isize..=1 {
                         let nx = (x as isize + kx) as usize;
                         let ny_val = y_plane[row_off + nx];
                         let dy = ny_val - cy;
                         let spatial = match kx * kx + ky * ky {
                             0 => 1.0,
-                            1 => 0.88,
-                            2 => 0.74,
-                            4 => 0.52,
-                            5 => 0.38,
-                            _ => 0.24,
+                            1 => 0.80,
+                            _ => 0.60,
                         };
                         let wy = spatial * (-dy * dy * inv_2_sy2).exp();
                         acc_y += ny_val * wy;
@@ -130,14 +123,18 @@ pub fn denoise_ycbcr_edge_preserving(
 
                 let filtered_y = acc_y / wy_sum.max(1e-6);
                 let detail = cy - filtered_y;
+                let abs_d = detail.abs();
 
-                // Ten bölgesinde yumuşak geçiş; nesne kenarlarında temiz mikro-netlik
-                let out_y = if skin_w > 0.42 {
-                    let smooth = (0.48 + skin_w * 0.28).clamp(0.45, 0.76);
-                    cy * (1.0 - smooth) + filtered_y * smooth
+                let out_y = if skin_w > 0.45 {
+                    if abs_d > 0.015 {
+                        (cy + detail * 0.28).max(0.0)
+                    } else {
+                        cy * 0.68 + filtered_y * 0.32
+                    }
+                } else if abs_d > 0.008 {
+                    (cy + detail * 0.52).max(0.0)
                 } else {
-                    let sharp = if detail.abs() > 0.012 { 0.28 } else { -0.22 };
-                    (cy + detail * sharp).max(0.0)
+                    cy * 0.72 + filtered_y * 0.28
                 };
 
                 y_row[x] = out_y;

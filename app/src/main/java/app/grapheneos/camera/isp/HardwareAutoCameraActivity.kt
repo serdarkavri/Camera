@@ -441,12 +441,26 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                     capBuilder.setResolutionSelector(resSelector)
                 }
 
-                if (!usingHalExt && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                if (!usingHalExt) {
                     val capExt = Camera2Interop.Extender(capBuilder)
                     capExt.setCaptureRequestOption(
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                     )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.EDGE_MODE,
+                        CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.NOISE_REDUCTION_MODE,
+                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    )
+                    if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
                 }
 
                 imageCapture = capBuilder.build()
@@ -733,52 +747,161 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         captureNextFrame()
     }
 
+    private fun estimateFrameShift(base: Bitmap, target: Bitmap): Pair<Int, Int> {
+        val sw = 160
+        val sh = max(90, (sw * base.height) / max(1, base.width))
+        val bSmall = Bitmap.createScaledBitmap(base, sw, sh, true)
+        val tSmall = Bitmap.createScaledBitmap(target, sw, sh, true)
+        val bPx = IntArray(sw * sh)
+        val tPx = IntArray(sw * sh)
+        bSmall.getPixels(bPx, 0, sw, 0, 0, sw, sh)
+        tSmall.getPixels(tPx, 0, sw, 0, 0, sw, sh)
+        bSmall.recycle()
+        tSmall.recycle()
+
+        val margin = 12
+        var bestDx = 0
+        var bestDy = 0
+        var bestSad = Long.MAX_VALUE
+
+        for (dy in -8..8 step 2) {
+            for (dx in -8..8 step 2) {
+                var sad = 0L
+                var y = margin
+                while (y < sh - margin) {
+                    val bRow = y * sw
+                    val tRow = (y + dy) * sw
+                    var x = margin
+                    while (x < sw - margin) {
+                        val bc = bPx[bRow + x]
+                        val tc = tPx[tRow + x + dx]
+                        val bl = ((bc shr 16) and 0xFF) + ((bc shr 8) and 0xFF) + (bc and 0xFF)
+                        val tl = ((tc shr 16) and 0xFF) + ((tc shr 8) and 0xFF) + (tc and 0xFF)
+                        sad += abs(bl - tl)
+                        x += 2
+                    }
+                    y += 2
+                }
+                if (sad < bestSad) {
+                    bestSad = sad
+                    bestDx = dx
+                    bestDy = dy
+                }
+            }
+        }
+
+        val scaleX = base.width.toFloat() / sw.toFloat()
+        val scaleY = base.height.toFloat() / sh.toFloat()
+        return Pair((bestDx * scaleX).toInt(), (bestDy * scaleY).toInt())
+    }
+
     private fun mergeNightFrames(frames: List<Bitmap>): Bitmap {
         val base = frames[0]
         val w = base.width
         val h = base.height
         val total = w * h
+
+        val basePx = IntArray(total)
+        base.getPixels(basePx, 0, w, 0, 0, w, h)
+
         val accR = IntArray(total)
         val accG = IntArray(total)
         val accB = IntArray(total)
-        val rowBuf = IntArray(w)
+        val wSum = IntArray(total)
 
-        for (bmp in frames) {
+        for (i in 0 until total) {
+            val c = basePx[i]
+            accR[i] = ((c shr 16) and 0xFF) * 2
+            accG[i] = ((c shr 8) and 0xFF) * 2
+            accB[i] = (c and 0xFF) * 2
+            wSum[i] = 2
+        }
+
+        val curPx = IntArray(total)
+        for (fIdx in 1 until frames.size) {
+            val bmp = frames[fIdx]
             val scaled = if (bmp.width == w && bmp.height == h) bmp else Bitmap.createScaledBitmap(bmp, w, h, true)
+            val (dx, dy) = estimateFrameShift(base, scaled)
+            scaled.getPixels(curPx, 0, w, 0, 0, w, h)
+
             for (y in 0 until h) {
-                scaled.getPixels(rowBuf, 0, w, 0, y, w, 1)
-                val off = y * w
+                val ty = y + dy
+                if (ty < 0 || ty >= h) continue
+                val bRow = y * w
+                val tRow = ty * w
                 for (x in 0 until w) {
-                    val c = rowBuf[x]
-                    accR[off + x] += (c shr 16) and 0xFF
-                    accG[off + x] += (c shr 8) and 0xFF
-                    accB[off + x] += c and 0xFF
+                    val tx = x + dx
+                    if (tx < 0 || tx >= w) continue
+                    val bc = basePx[bRow + x]
+                    val tc = curPx[tRow + tx]
+                    val br = (bc shr 16) and 0xFF
+                    val bg = (bc shr 8) and 0xFF
+                    val bb = bc and 0xFF
+                    val tr = (tc shr 16) and 0xFF
+                    val tg = (tc shr 8) and 0xFF
+                    val tb = tc and 0xFF
+
+                    val diff = abs(tr - br) + abs(tg - bg) + abs(tb - bb)
+                    if (diff < 54) {
+                        val idx = bRow + x
+                        accR[idx] += tr
+                        accG[idx] += tg
+                        accB[idx] += tb
+                        wSum[idx] += 1
+                    }
                 }
             }
             if (scaled != bmp) scaled.recycle()
             bmp.recycle()
         }
+        base.recycle()
 
-        // Gece ton eğrisi LUT (gölgeleri aydınlat, parlak sokak lambalarını koru)
-        val n = frames.size.toFloat()
         val nightLut = IntArray(256) { i ->
-            val v = (i / 255.0).pow(0.76)
-            val lifted = v + 0.14 * v * (1.0 - v) * (1.0 - v)
+            val v = (i / 255.0).pow(0.84)
+            val lifted = v + 0.08 * v * (1.0 - v) * (1.0 - v)
             (lifted * 255.0 + 0.5).toInt().coerceIn(0, 255)
         }
 
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        for (y in 0 until h) {
-            val off = y * w
-            for (x in 0 until w) {
-                val idx = off + x
-                val r = nightLut[(accR[idx] / n).toInt().coerceIn(0, 255)]
-                val g = nightLut[(accG[idx] / n).toInt().coerceIn(0, 255)]
-                val b = nightLut[(accB[idx] / n).toInt().coerceIn(0, 255)]
-                rowBuf[x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            }
-            out.setPixels(rowBuf, 0, w, 0, y, w, 1)
+        val mergedPx = IntArray(total)
+        for (i in 0 until total) {
+            val denom = wSum[i]
+            val r = nightLut[(accR[i] / denom).coerceIn(0, 255)]
+            val g = nightLut[(accG[i] / denom).coerceIn(0, 255)]
+            val b = nightLut[(accB[i] / denom).coerceIn(0, 255)]
+            mergedPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
+
+        val outPx = mergedPx.copyOf()
+        for (y in 1 until (h - 1)) {
+            val row = y * w
+            for (x in 1 until (w - 1)) {
+                val idx = row + x
+                val c = mergedPx[idx]
+                val n = mergedPx[idx - w]
+                val s = mergedPx[idx + w]
+                val l = mergedPx[idx - 1]
+                val rP = mergedPx[idx + 1]
+
+                fun sharpenChan(shift: Int): Int {
+                    val cv = (c shr shift) and 0xFF
+                    val avg = (((n shr shift) and 0xFF) + ((s shr shift) and 0xFF) +
+                               ((l shr shift) and 0xFF) + ((rP shr shift) and 0xFF)) shr 2
+                    val diff = cv - avg
+                    return if (abs(diff) > 3) {
+                        (cv + (diff * 0.45f).toInt()).coerceIn(0, 255)
+                    } else {
+                        cv
+                    }
+                }
+                val sr = sharpenChan(16)
+                val sg = sharpenChan(8)
+                val sb = sharpenChan(0)
+                outPx[idx] = (0xFF shl 24) or (sr shl 16) or (sg shl 8) or sb
+            }
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(outPx, 0, w, 0, 0, w, h)
         return out
     }
 

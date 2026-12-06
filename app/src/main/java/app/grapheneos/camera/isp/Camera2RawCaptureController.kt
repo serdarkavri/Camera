@@ -355,16 +355,20 @@ class Camera2RawCaptureController(
         if (planes.size == 1) return planes[0]
         val base = planes[0]
         val out = ByteArray(base.size)
-        val count = planes.size
         var i = 0
         while (i + 1 < base.size) {
-            var sum = 0
-            for (p in planes) {
-                val lo = p[i].toInt() and 0xFF
-                val hi = p[i + 1].toInt() and 0xFF
-                sum += (hi shl 8) or lo
+            val baseVal = ((base[i + 1].toInt() and 0xFF) shl 8) or (base[i].toInt() and 0xFF)
+            var sum = baseVal * 2
+            var w = 2
+            for (k in 1 until planes.size) {
+                val p = planes[k]
+                val v = ((p[i + 1].toInt() and 0xFF) shl 8) or (p[i].toInt() and 0xFF)
+                if (kotlin.math.abs(v - baseVal) < 64) {
+                    sum += v
+                    w += 1
+                }
             }
-            val avg = (sum / count) and 0xFFFF
+            val avg = (sum / w) and 0xFFFF
             out[i] = (avg and 0xFF).toByte()
             out[i + 1] = ((avg ushr 8) and 0xFF).toByte()
             i += 2
