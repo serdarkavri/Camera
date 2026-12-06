@@ -1,19 +1,17 @@
-use super::types::{CfaPattern, RgbPixel};
+use super::types::{BayerPattern, RgbPixel};
 use rayon::prelude::*;
 
-/// Samsung ISOCELL HP2 (S25 Ultra) gibi sensörlerde Gr ve Gb kanalları arasındaki
-/// mikro hassasiyet farkını eşitleyerek 2x2 piksel/ızgara (maze/zipper) bozulmalarını yok eder.
-fn equilibrate_greens(raw: &[f32], width: usize, height: usize, pattern: CfaPattern) -> Vec<f32> {
+fn equilibrate_greens(raw: &[f32], width: usize, height: usize, pattern: BayerPattern) -> Vec<f32> {
     let mut out = raw.to_vec();
     if width < 6 || height < 6 {
         return out;
     }
 
-    let (gr_row, gr_col, gb_row, gb_col) = match pattern {
-        CfaPattern::Rggb => (0usize, 1usize, 1usize, 0usize),
-        CfaPattern::Bggr => (1usize, 0usize, 0usize, 1usize),
-        CfaPattern::Grbg => (0usize, 0usize, 1usize, 1usize),
-        CfaPattern::Gbrg => (1usize, 1usize, 0usize, 0usize),
+    let (gr_row, gr_col) = match pattern {
+        BayerPattern::Rggb => (0usize, 1usize),
+        BayerPattern::Bggr => (1usize, 0usize),
+        BayerPattern::Grbg => (0usize, 0usize),
+        BayerPattern::Gbrg => (1usize, 1usize),
     };
 
     let (sum_gr, sum_gb, pairs) = (2..(height - 2))
@@ -30,7 +28,6 @@ fn equilibrate_greens(raw: &[f32], width: usize, height: usize, pattern: CfaPatt
                 let mut x = 2 + ((gr_col + 2) & 1);
                 while x < width - 2 {
                     let gr = raw[y * width + x];
-                    // Çapraz komşu Gb pikselleri
                     let gb1 = raw[(y - 1) * width + (x - 1)];
                     let gb2 = raw[(y - 1) * width + (x + 1)];
                     let gb3 = raw[(y + 1) * width + (x - 1)];
@@ -54,7 +51,6 @@ fn equilibrate_greens(raw: &[f32], width: usize, height: usize, pattern: CfaPatt
 
     if pairs > 256 && sum_gr > 1e-3 && sum_gb > 1e-3 {
         let ratio = (sum_gb / sum_gr) as f32;
-        // Sadece sensör içi küçük sapmaları (%0.92 - %1.08) düzelt
         if (ratio - 1.0).abs() < 0.08 {
             out.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
                 if (y & 1) == gr_row {
@@ -68,8 +64,6 @@ fn equilibrate_greens(raw: &[f32], width: usize, height: usize, pattern: CfaPatt
         }
     }
 
-    let _ = gb_row;
-    let _ = gb_col;
     out
 }
 
@@ -80,19 +74,18 @@ fn sample_clamped(buf: &[f32], width: usize, height: usize, x: isize, y: isize) 
     buf[cy * width + cx]
 }
 
-/// 5x5 Malvar-He-Cutler (MHC) + Yönlü Gradyan Koruma + Yanlış Renk (False-Color) Bastırma.
-/// Piksel kırılmalarını ve renkli hareleri ortadan kaldırır.
-pub fn demosaic_mhc(
-    raw: &[f32],
+pub fn demosaic_mhc(bayer: &[f32],
     width: usize,
     height: usize,
-    pattern: CfaPattern,
-) -> Vec<RgbPixel> {
+    cfa: BayerPattern,) -> Vec<RgbPixel> {
+    let width = width;
+    let height = height;
+    let pattern = cfa;
     let len = width * height;
-    let eq_raw = equilibrate_greens(raw, width, height, pattern);
-    let mut rgb = vec![RgbPixel::default(); len];
+    let raw_slice: &[f32] = bayer;
+    let eq_raw = equilibrate_greens(raw_slice, width, height, pattern);
+    let mut rgb = vec![RgbPixel { r: 0.0, g: 0.0, b: 0.0 }; len];
 
-    // 1. Aşama: Yönlü gradyan ağırlıklı Yeşil (G) kanal enterpolasyonu (zipper etkisini önler)
     let mut g_plane = vec![0.0f32; len];
     g_plane
         .par_chunks_mut(width)
@@ -103,8 +96,8 @@ pub fn demosaic_mhc(
                 let xi = x as isize;
                 let c = sample_clamped(&eq_raw, width, height, xi, yi);
                 let is_green = match pattern {
-                    CfaPattern::Rggb | CfaPattern::Bggr => ((x + y) & 1) == 1,
-                    CfaPattern::Grbg | CfaPattern::Gbrg => ((x + y) & 1) == 0,
+                    BayerPattern::Rggb | BayerPattern::Bggr => ((x + y) & 1) == 1,
+                    BayerPattern::Grbg | BayerPattern::Gbrg => ((x + y) & 1) == 0,
                 };
 
                 if is_green {
@@ -120,7 +113,6 @@ pub fn demosaic_mhc(
                     let c_w2 = sample_clamped(&eq_raw, width, height, xi - 2, yi);
                     let c_e2 = sample_clamped(&eq_raw, width, height, xi + 2, yi);
 
-                    // Yatay ve dikey gradyan analizi
                     let grad_h = (g_w - g_e).abs() + (2.0 * c - c_w2 - c_e2).abs() * 0.5;
                     let grad_v = (g_n - g_s).abs() + (2.0 * c - c_n2 - c_s2).abs() * 0.5;
 
@@ -138,7 +130,6 @@ pub fn demosaic_mhc(
             }
         });
 
-    // 2. Aşama: Renk farkı uzayında (R - G, B - G) yüksek doğruluklu R ve B enterpolasyonu
     rgb.par_chunks_mut(width)
         .enumerate()
         .for_each(|(y, out_row)| {
@@ -149,17 +140,15 @@ pub fn demosaic_mhc(
                 let g_c = g_plane[idx];
                 let raw_c = eq_raw[idx];
 
-                // Pikselin Bayer kimliği: 0=R, 1=Gr(R satırında G), 2=Gb(B satırında G), 3=B
                 let cell = match pattern {
-                    CfaPattern::Rggb => ((y & 1) << 1) | (x & 1),
-                    CfaPattern::Grbg => ((y & 1) << 1) | ((x + 1) & 1),
-                    CfaPattern::Gbrg => (((y + 1) & 1) << 1) | (x & 1),
-                    CfaPattern::Bggr => (((y + 1) & 1) << 1) | ((x + 1) & 1),
+                    BayerPattern::Rggb => ((y & 1) << 1) | (x & 1),
+                    BayerPattern::Grbg => ((y & 1) << 1) | ((x + 1) & 1),
+                    BayerPattern::Gbrg => (((y + 1) & 1) << 1) | (x & 1),
+                    BayerPattern::Bggr => (((y + 1) & 1) << 1) | ((x + 1) & 1),
                 };
 
                 let (r_val, b_val) = match cell {
                     0 => {
-                        // R pikseli: B çapraz komşulardan (B - G) farkı ile bulunur
                         let d_nw = sample_clamped(&eq_raw, width, height, xi - 1, yi - 1)
                             - sample_clamped(&g_plane, width, height, xi - 1, yi - 1);
                         let d_ne = sample_clamped(&eq_raw, width, height, xi + 1, yi - 1)
@@ -177,7 +166,6 @@ pub fn demosaic_mhc(
                         (raw_c, (g_c + b_diff).max(0.0))
                     }
                     1 => {
-                        // Gr pikseli (yatayda R, dikeyde B)
                         let r_w = sample_clamped(&eq_raw, width, height, xi - 1, yi)
                             - sample_clamped(&g_plane, width, height, xi - 1, yi);
                         let r_e = sample_clamped(&eq_raw, width, height, xi + 1, yi)
@@ -193,7 +181,6 @@ pub fn demosaic_mhc(
                         )
                     }
                     2 => {
-                        // Gb pikseli (yatayda B, dikeyde R)
                         let b_w = sample_clamped(&eq_raw, width, height, xi - 1, yi)
                             - sample_clamped(&g_plane, width, height, xi - 1, yi);
                         let b_e = sample_clamped(&eq_raw, width, height, xi + 1, yi)
@@ -209,7 +196,6 @@ pub fn demosaic_mhc(
                         )
                     }
                     _ => {
-                        // B pikseli: R çapraz komşulardan (R - G) farkı ile bulunur
                         let d_nw = sample_clamped(&eq_raw, width, height, xi - 1, yi - 1)
                             - sample_clamped(&g_plane, width, height, xi - 1, yi - 1);
                         let d_ne = sample_clamped(&eq_raw, width, height, xi + 1, yi - 1)
