@@ -28,6 +28,7 @@ import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -39,8 +40,10 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -83,7 +86,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity() {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz9A"
+        private const val TAG = "M3eHardwareFaz9B"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -133,12 +136,15 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private lateinit var videoDrawerRow: LinearLayout
     private lateinit var drawerMirrorChip: TextView
     private lateinit var drawerSelfieIllumChip: TextView
+    private lateinit var drawerAudioFocusChip: TextView
 
     private lateinit var lensPillBar: LinearLayout
     private val lensButtons = mutableMapOf<Float, TextView>()
 
+    private lateinit var galleryBtnFrame: FrameLayout
     private lateinit var galleryThumbView: ImageView
     private lateinit var galleryVideoBadge: ImageView
+    private lateinit var flipBtnFrame: FrameLayout
 
     private lateinit var shutterOuter: FrameLayout
     private lateinit var shutterRing: M3eShutterRingView
@@ -163,6 +169,8 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private lateinit var rightQuickText: TextView
 
     private lateinit var motionMonitor: MotionStabilityMonitor
+    private lateinit var rotationController: SensorRotationController
+    private lateinit var audioFocusManager: VideoAudioFocusManager
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
@@ -179,6 +187,10 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private var photoSubMode: PhotoSubMode = PhotoSubMode.PHOTO
     private var resolutionTier: ResolutionTier = ResolutionTier.MP_12
     private var selfieIllumMode: SelfieIllumMode = SelfieIllumMode.AUTO
+    private var audioFocusProfile: VideoAudioFocusManager.AudioFocusProfile =
+        VideoAudioFocusManager.AudioFocusProfile.VOICE_FOCUS
+    private var activeAudioDspTag: String = "Ses Odağı"
+
     private var lensFacing: Int = CameraSelector.LENS_FACING_BACK
     private var selectedZoom: Float = 1.0f
     private var selectedFps: Int = 30
@@ -188,14 +200,24 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private var isRecording: Boolean = false
     private var isCapturingPhoto: Boolean = false
     private var recStartMs: Long = 0L
+    private var userManuallyAdjustedEv: Boolean = false
 
-    // Canlı ortam ışığı ve gürültü algılama (ImageAnalysis 320x240)
+    // Canlı ortam ışığı, parlama ve gürültü algılama (ImageAnalysis 320x240)
     @Volatile
     private var liveSceneLuma: Float = 128f
 
     @Volatile
+    private var liveBrightSpikeRatio: Float = 0f
+
+    @Volatile
     private var isLowLightScene: Boolean = false
+
+    @Volatile
+    private var isHighFlareScene: Boolean = false
+
     private var lastLumaAnalyzeMs: Long = 0L
+    private var lastVideoTuningLowLight: Boolean = false
+    private var lastVideoTuningHighFlare: Boolean = false
     private var savedScreenBrightness: Float = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
     private var lastFocusNormX: Float = 0.5f
@@ -209,7 +231,13 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         override fun run() {
             if (!isRecording) return
             val elapsedSec = ((System.currentTimeMillis() - recStartMs) / 1000L).coerceAtLeast(0L)
-            recTimerBadge.text = String.format(Locale.US, "● %02d:%02d", elapsedSec / 60L, elapsedSec % 60L)
+            recTimerBadge.text = String.format(
+                Locale.US,
+                "● %02d:%02d • %s",
+                elapsedSec / 60L,
+                elapsedSec % 60L,
+                activeAudioDspTag
+            )
             mainHandler.postDelayed(this, 500L)
         }
     }
@@ -218,11 +246,23 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         M3eTheme.enableHighRefreshRate(this)
+
         motionMonitor = MotionStabilityMonitor(this).apply {
             onStabilityUpdate = { score, label ->
                 runOnUiThread { updateStabilityBadge(score, label) }
             }
         }
+
+        audioFocusManager = VideoAudioFocusManager(this).apply {
+            onDspStatusChanged = { tag ->
+                activeAudioDspTag = tag
+            }
+        }
+
+        rotationController = SensorRotationController(this) { surfaceRot, iconDeg ->
+            runOnUiThread { handleDeviceRotation360(surfaceRot, iconDeg) }
+        }
+
         applyInitialModeFromIntent()
         setContentView(buildMaterialExpressiveUi())
 
@@ -240,25 +280,53 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         M3eTheme.enableHighRefreshRate(this)
+        rotationController.start()
         M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
         updateMotionSensorState()
     }
 
     override fun onPause() {
+        rotationController.stop()
         deactivateSelfieIllumination()
         motionMonitor.stop()
+        if (isRecording) stopVideoRecording()
+        audioFocusManager.stopAndRelease()
         super.onPause()
     }
 
     override fun onDestroy() {
+        rotationController.stop()
         deactivateSelfieIllumination()
         motionMonitor.stop()
         mainHandler.removeCallbacksAndMessages(null)
         activeRecording?.stop()
         activeRecording = null
+        audioFocusManager.stopAndRelease()
         processingExecutor.shutdown()
         analysisExecutor.shutdown()
         super.onDestroy()
+    }
+
+    /**
+     * 360° tam sensör dönüş işleyicisi (0° / 90° / 180° / 270°):
+     * - Kayıt dışı iken VideoCapture ve ImageCapture yönelimini anında günceller.
+     * - Activity yeniden başlamadığı için video kaydı ve 120Hz önizleme asla kesilmez!
+     * - Arayüz ikonlarını en kısa yay (shortest-arc) üzerinden GPU ile döndürür.
+     */
+    private fun handleDeviceRotation360(surfaceRot: Int, iconDeg: Float) {
+        imageCapture?.targetRotation = surfaceRot
+        if (!isRecording) {
+            videoCapture?.targetRotation = surfaceRot
+        }
+
+        SensorRotationController.animateViewShortestArc(topMpBadge, iconDeg)
+        SensorRotationController.animateViewShortestArc(galleryBtnFrame, iconDeg)
+        SensorRotationController.animateViewShortestArc(flipBtnFrame, iconDeg)
+        SensorRotationController.animateViewShortestArc(tuneToggleBtn, iconDeg)
+        SensorRotationController.animateViewShortestArc(shutterIcon, iconDeg)
+        lensButtons.values.forEach { chip ->
+            SensorRotationController.animateViewShortestArc(chip, iconDeg)
+        }
     }
 
     private fun updateMotionSensorState() {
@@ -267,14 +335,16 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             stabilityPill.visibility = View.VISIBLE
         } else {
             motionMonitor.stop()
-            if (!isLowLightScene || isVideoMode) {
+            if (!isLowLightScene) {
                 stabilityPill.visibility = View.GONE
+            } else {
+                updateLiveLowLightUi(isLowLightScene, isHighFlareScene)
             }
         }
     }
 
     private fun updateStabilityBadge(score: Float, label: String) {
-        if (photoSubMode != PhotoSubMode.NIGHT || isCapturingPhoto) return
+        if (photoSubMode != PhotoSubMode.NIGHT || isVideoMode || isCapturingPhoto) return
         stabilityPill.visibility = View.VISIBLE
         val dotColor = when {
             score >= 0.82f -> M3eTheme.STABILITY_GOOD
@@ -285,20 +355,105 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         stabilityText.text = label
     }
 
-    private fun updateLiveLowLightUi(lowLight: Boolean) {
-        if (isVideoMode || isCapturingPhoto) return
-        if (photoSubMode == PhotoSubMode.NIGHT) return
+    private fun updateLiveLowLightUi(lowLight: Boolean, highFlare: Boolean) {
+        if (isCapturingPhoto) return
+        if (!isVideoMode && photoSubMode == PhotoSubMode.NIGHT) return
+
+        if (isVideoMode) {
+            if (isRecording) {
+                stabilityPill.visibility = View.GONE
+                return
+            }
+            if (lowLight) {
+                stabilityPill.visibility = View.VISIBLE
+                stabilityDot.background = M3eTheme.circle(this, M3eTheme.RAW_ACCENT)
+                stabilityText.text = if (highFlare) {
+                    "Düşük Işık • Video NR + Parlama Koruması"
+                } else {
+                    "Düşük Işık • Video Gürültü Koruması Aktif"
+                }
+            } else {
+                stabilityPill.visibility = View.GONE
+            }
+            return
+        }
 
         if (lowLight) {
             stabilityPill.visibility = View.VISIBLE
             stabilityDot.background = M3eTheme.circle(this, M3eTheme.RAW_ACCENT)
-            stabilityText.text = if (lensFacing == CameraSelector.LENS_FACING_FRONT && selfieIllumMode != SelfieIllumMode.OFF) {
-                "Düşük Işık • Selfie Işığı Hazır"
-            } else {
-                "Düşük Işık • Gürültü Koruması Aktif"
+            stabilityText.text = when {
+                lensFacing == CameraSelector.LENS_FACING_FRONT && selfieIllumMode != SelfieIllumMode.OFF ->
+                    "Düşük Işık • Selfie Işığı Hazır"
+                highFlare -> "Düşük Işık • Anti-Flare & NR Aktif"
+                else -> "Düşük Işık • Gürültü Koruması Aktif"
             }
         } else {
             stabilityPill.visibility = View.GONE
+        }
+    }
+
+    /**
+     * Video modunda canlı düşük ışık / sokak lambası parlaması algılandığında Qualcomm ISP
+     * gürültü bastırma ve parlama koruma seçeneklerini FPS düşürmeden anında uygular.
+     */
+    private fun applyLiveVideoLowLightTuning(lowLight: Boolean, highFlare: Boolean) {
+        if (!isVideoMode) return
+        val cam = camera ?: return
+        if (lowLight == lastVideoTuningLowLight && highFlare == lastVideoTuningHighFlare) return
+        lastVideoTuningLowLight = lowLight
+        lastVideoTuningHighFlare = highFlare
+
+        try {
+            val c2Ctrl = Camera2CameraControl.from(cam.cameraControl)
+            val opts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                    Range(selectedFps, selectedFps)
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.NOISE_REDUCTION_MODE,
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.HOT_PIXEL_MODE,
+                    CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.SHADING_MODE,
+                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.EDGE_MODE,
+                    if (lowLight) CaptureRequest.EDGE_MODE_FAST else CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.TONEMAP_MODE,
+                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+                )
+                .build()
+            c2Ctrl.setCaptureRequestOptions(opts)
+
+            // Kullanıcı manuel EV ayarlamadıysa düşük ışıkta aşırı sokak lambası parlamasını yumuşat
+            if (!userManuallyAdjustedEv) {
+                val expState = cam.cameraInfo.exposureState
+                if (expState.isExposureCompensationSupported) {
+                    val step = expState.exposureCompensationStep.toFloat().coerceAtLeast(0.05f)
+                    val targetEv = if (lowLight && highFlare) -0.3f else 0.0f
+                    val idx = (targetEv / step).roundToInt()
+                        .coerceIn(expState.exposureCompensationRange.lower, expState.exposureCompensationRange.upper)
+                    cam.cameraControl.setExposureCompensationIndex(idx)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Canli video NR/Anti-Flare ayari atlandi", e)
         }
     }
 
@@ -488,6 +643,11 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             .build()
     }
 
+    /**
+     * Düşük maliyetli 320x240 YUV analizcisi:
+     * Hem ortalama ortam parlaklığını (düşük ışık tespiti) hem de parlak nokta oranını
+     * (sokak lambası/far parlaması tespiti) sıfır FPS düşüşüyle canlı ölçer.
+     */
     private fun buildLowLightAnalyzer(): ImageAnalysis {
         val resSel = ResolutionSelector.Builder()
             .setResolutionStrategy(
@@ -511,21 +671,34 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                             val rem = yBuf.remaining()
                             if (rem > 0) {
                                 var sum = 0L
+                                var brightCnt = 0L
                                 var cnt = 0L
                                 var i = 0
                                 val step = 16
                                 while (i < rem) {
-                                    sum += (yBuf.get(i).toInt() and 0xFF)
+                                    val v = yBuf.get(i).toInt() and 0xFF
+                                    sum += v
+                                    if (v >= 235) brightCnt++
                                     cnt++
                                     i += step
                                 }
                                 if (cnt > 0) {
                                     val avg = sum.toFloat() / cnt.toFloat()
+                                    val spikeRatio = brightCnt.toFloat() / cnt.toFloat()
                                     liveSceneLuma = liveSceneLuma * 0.65f + avg * 0.35f
+                                    liveBrightSpikeRatio = liveBrightSpikeRatio * 0.65f + spikeRatio * 0.35f
                                     val lowNow = liveSceneLuma < 56f
-                                    if (lowNow != isLowLightScene) {
+                                    val flareNow = lowNow && liveBrightSpikeRatio > 0.010f
+
+                                    if (lowNow != isLowLightScene || flareNow != isHighFlareScene) {
                                         isLowLightScene = lowNow
-                                        runOnUiThread { updateLiveLowLightUi(lowNow) }
+                                        isHighFlareScene = flareNow
+                                        runOnUiThread {
+                                            updateLiveLowLightUi(lowNow, flareNow)
+                                            if (isVideoMode) {
+                                                applyLiveVideoLowLightTuning(lowNow, flareNow)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -541,6 +714,9 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private fun bindCurrentMode() {
         val provider = cameraProvider ?: return
         if (isRecording) stopVideoRecording()
+        userManuallyAdjustedEv = false
+        lastVideoTuningLowLight = false
+        lastVideoTuningHighFlare = false
 
         val finalSelector = buildCameraSelector()
         val previewBuilder = Preview.Builder()
@@ -548,7 +724,15 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
         previewExt.setCaptureRequestOption(
             CaptureRequest.CONTROL_AF_MODE,
-            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            if (isVideoMode) {
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            } else {
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            }
+        )
+        previewExt.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
         )
         if (lensFacing == CameraSelector.LENS_FACING_BACK) {
             previewExt.setCaptureRequestOption(
@@ -561,6 +745,32 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                 Range(selectedFps, selectedFps)
             )
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            )
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.HOT_PIXEL_MODE,
+                CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+            )
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.SHADING_MODE,
+                CaptureRequest.SHADING_MODE_HIGH_QUALITY
+            )
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+            )
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.EDGE_MODE,
+                CaptureRequest.EDGE_MODE_HIGH_QUALITY
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.DISTORTION_CORRECTION_MODE,
+                    CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                )
+            }
             val stabMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
             } else {
@@ -583,19 +793,27 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             it.setSurfaceProvider(previewView.surfaceProvider)
         }
 
+        val targetRot = rotationController.currentSurfaceRotation
+
         try {
             provider.unbindAll()
 
             if (isVideoMode) {
                 imageCapture = null
-                imageAnalysis = null
                 val qualities = if (use4kVideo) {
                     listOf(Quality.UHD, Quality.FHD, Quality.HD)
                 } else {
                     listOf(Quality.FHD, Quality.HD)
                 }
+                val targetBitrate = when {
+                    use4kVideo && selectedFps >= 60 -> 48_000_000
+                    use4kVideo -> 34_000_000
+                    selectedFps >= 60 -> 22_000_000
+                    else -> 16_000_000
+                }
                 val recorder = Recorder.Builder()
                     .setQualitySelector(QualitySelector.fromOrderedList(qualities))
+                    .setTargetVideoEncodingBitRate(targetBitrate)
                     .build()
 
                 val mirrorSetting = if (frontMirrorEnabled) {
@@ -607,9 +825,20 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 videoCapture = VideoCapture.Builder(recorder)
                     .setVideoStabilizationEnabled(true)
                     .setMirrorMode(mirrorSetting)
+                    .setTargetFrameRate(Range(selectedFps, selectedFps))
+                    .setTargetRotation(targetRot)
                     .build()
 
-                camera = provider.bindToLifecycle(this, finalSelector, preview, videoCapture)
+                val analyzer = buildLowLightAnalyzer()
+                imageAnalysis = analyzer
+
+                camera = try {
+                    provider.bindToLifecycle(this, finalSelector, preview, videoCapture, analyzer)
+                } catch (_: Exception) {
+                    // Bazı 4K60 akış kombinasyonlarında 3. akış desteklenmezse 2 akışla devam et
+                    imageAnalysis = null
+                    provider.bindToLifecycle(this, finalSelector, preview, videoCapture)
+                }
             } else {
                 videoCapture = null
                 val capMode = if (photoSubMode == PhotoSubMode.NIGHT || photoSubMode == PhotoSubMode.HDR) {
@@ -620,6 +849,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 val capBuilder = ImageCapture.Builder()
                     .setCaptureMode(capMode)
                     .setJpegQuality(97)
+                    .setTargetRotation(targetRot)
 
                 val useBase12Mp = photoSubMode != PhotoSubMode.PHOTO || boundPhysicalCameraId != null
                 val targetSize = findBestResolutionForTier(if (useBase12Mp) ResolutionTier.MP_12 else resolutionTier)
@@ -639,6 +869,10 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 capExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AF_MODE,
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
+                capExt.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
                 )
                 capExt.setCaptureRequestOption(
                     CaptureRequest.EDGE_MODE,
@@ -719,7 +953,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         }
 
         val engineTag = when {
-            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps • OIS+EIS"
+            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps • 360° • ${audioFocusProfile.shortLabel}"
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
             photoSubMode == PhotoSubMode.NIGHT -> "Gece • Hibrit 5-Kare Anti-Flare"
@@ -762,7 +996,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             }
         }
 
-        if (requestedZoom > 1.2f) {
+        if (requestedZoom > 1.2f && !isRecording) {
             mainHandler.postDelayed({ triggerSilentCenterFocus() }, 160L)
         }
     }
@@ -847,10 +1081,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         finish()
     }
 
-    /**
-     * Selfie Illumination (4500K Doğal Stüdyo Ekran Işığı):
-     * Gece ön kamera çekiminde yüzü eşit, yumuşak ve doğal cilt tonuyla aydınlatır.
-     */
     private fun shouldUseSelfieIllumination(): Boolean {
         if (lensFacing != CameraSelector.LENS_FACING_FRONT || isVideoMode) return false
         return when (selfieIllumMode) {
@@ -891,7 +1121,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         when (photoSubMode) {
             PhotoSubMode.NIGHT -> {
                 if (isFront) {
-                    // Ön kamera Gece: Selfie Illumination + 3 kare sıfır-leke cilt koruyucu füzyon!
                     captureRustMultiFrameFusion(
                         evSchedule = listOf(0.0f, 0.0f, 0.0f),
                         rustMode = RustComputationalBridge.MODE_SELFIE_NIGHT,
@@ -901,7 +1130,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                         useSelfieLight = useIllum
                     )
                 } else {
-                    // Arka kamera Gece: Google ZSL (-0.3 EV sabit 5 kare -> ZERO AE lag, ZERO white/black blotch!)
                     captureRustMultiFrameFusion(
                         evSchedule = listOf(-0.3f, -0.3f, -0.3f, -0.3f, -0.3f),
                         rustMode = RustComputationalBridge.MODE_NIGHT_HDR,
@@ -923,7 +1151,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             PhotoSubMode.PORTRAIT -> captureRustPortraitPhoto(useSelfieLight = useIllum)
             PhotoSubMode.PHOTO -> {
                 if (isFront && isLowLightScene && RustComputationalBridge.isNativeReady) {
-                    // Düşük ışıkta otomatik Selfie Illumination + 3-kare gürültüsüz selfie
                     captureRustMultiFrameFusion(
                         evSchedule = listOf(0.0f, 0.0f, 0.0f),
                         rustMode = RustComputationalBridge.MODE_SELFIE_NIGHT,
@@ -997,7 +1224,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
         val isTelephoto = (lensFacing == CameraSelector.LENS_FACING_BACK && selectedZoom >= 1.8f && resolutionTier == ResolutionTier.MP_12)
         if (isTelephoto && RustComputationalBridge.isNativeReady) {
-            // 2-kare sabit pozlama optik telefoto füzyon (sıfır AE gecikmesi, sıfır leke!)
             captureRustMultiFrameFusion(
                 evSchedule = listOf(-0.2f, -0.2f),
                 rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
@@ -1009,7 +1235,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             return
         }
 
-        // Düşük ışıkta arka kamera Fotoğraf modunda otomatik 3-kare gürültü temizliği (Sıfır leke!)
         if (lensFacing == CameraSelector.LENS_FACING_BACK && isLowLightScene && resolutionTier == ResolutionTier.MP_12 && RustComputationalBridge.isNativeReady) {
             captureRustMultiFrameFusion(
                 evSchedule = listOf(-0.2f, -0.2f, -0.2f),
@@ -1069,7 +1294,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             return
         }
 
-        // 50MP / 200MP donanım kaydı
         isCapturingPhoto = true
         shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
 
@@ -1115,13 +1339,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         )
     }
 
-    /**
-     * Google Night Sight + Samsung Nightography Hibrit Çok-Kareli Füzyon Motoru:
-     * - Gece & Selfie Gece: Eş-pozlama hızlı seri (sıfır AE gecikmesi, sıfır beyaz/siyah leke!).
-     * - Selfie Illumination aktifse çekimden 260ms önce ekranı 4500K stüdyo ışığına alır, kareler
-     *   bitince anında kapatır.
-     * - HDR+: 260ms AE oturma süreli 3-kare + Rust ampirik kazanç kalibrasyonu.
-     */
     private fun captureRustMultiFrameFusion(
         evSchedule: List<Float>,
         rustMode: Int,
@@ -1199,7 +1416,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                                 statusText.text = "$uiTitle • ($doneIdx/$totalFrames)"
 
                                 if (doneIdx >= totalFrames) {
-                                    // Tüm kareler sensörden alındı — ekran ışığını hemen kapat!
                                     restoreCameraState()
                                 }
 
@@ -1280,7 +1496,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
             if (evSupported && targetIdx != lastAppliedIdx) {
                 lastAppliedIdx = targetIdx
-                // EV değişiminde Samsung HAL'ın AE/ton eğrisinin tamamen oturması için 240ms bekle
                 val settleMs = if (rustMode == RustComputationalBridge.MODE_DAY_HDR) 260L else 170L
                 val future = cam.cameraControl.setExposureCompensationIndex(targetIdx)
                 future.addListener(
@@ -1295,7 +1510,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         statusText.text = "$uiTitle • Sabit Tutun (0/$totalFrames)"
         if (useSelfieLight) {
             activateSelfieIllumination()
-            // Ekran ışığı açıldıktan sonra ön kamera AE/AWB'nin yüze tam oturması için 280ms bekle
             mainHandler.postDelayed({ captureStep(0) }, 280L)
         } else {
             captureStep(0)
@@ -1424,6 +1638,9 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     private fun startVideoRecording() {
         val vc = videoCapture ?: return
+        // Kayıt başlarken 360° güncel yönelimi kilitle
+        vc.targetRotation = rotationController.currentSurfaceRotation
+
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val resTag = if (use4kVideo) "4K" else "1080p"
         val filename = "S25U_VID_${resTag}_${selectedFps}FPS_$ts.mp4"
@@ -1440,22 +1657,36 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         ).setContentValues(cv).build()
 
         var pending = vc.output.prepareRecording(this, opts)
-        if (hasAudioPermission()) pending = pending.withAudioEnabled()
+        val withAudio = hasAudioPermission()
+        if (withAudio) {
+            pending = pending.withAudioEnabled()
+            activeAudioDspTag = audioFocusProfile.shortLabel
+            audioFocusManager.startForRecording(
+                frontCamera = (lensFacing == CameraSelector.LENS_FACING_FRONT),
+                selectedProfile = audioFocusProfile
+            )
+        } else {
+            activeAudioDspTag = "Sessiz"
+        }
 
         activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> {
                     isRecording = true
                     recStartMs = System.currentTimeMillis()
+                    stabilityPill.visibility = View.GONE
                     recTimerBadge.visibility = View.VISIBLE
-                    recTimerBadge.text = "● 00:00"
+                    recTimerBadge.text = "● 00:00 • $activeAudioDspTag"
                     mainHandler.post(recTimerRunnable)
                     refreshShutterVisual()
                 }
                 is VideoRecordEvent.Finalize -> {
                     isRecording = false
+                    audioFocusManager.stopAndRelease()
                     mainHandler.removeCallbacks(recTimerRunnable)
                     recTimerBadge.visibility = View.GONE
+                    // Kayıt bittikten sonra yeni yönelime serbest bırak
+                    videoCapture?.targetRotation = rotationController.currentSurfaceRotation
                     refreshShutterVisual()
                     if (!event.hasError()) {
                         M3eLaunchGuard.lastCapturedUri = event.outputResults.outputUri
@@ -1474,6 +1705,21 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private fun stopVideoRecording() {
         activeRecording?.stop()
         activeRecording = null
+    }
+
+    private fun cycleAudioFocusProfile() {
+        audioFocusProfile = when (audioFocusProfile) {
+            VideoAudioFocusManager.AudioFocusProfile.VOICE_FOCUS ->
+                VideoAudioFocusManager.AudioFocusProfile.WIND_REDUCE
+            VideoAudioFocusManager.AudioFocusProfile.WIND_REDUCE ->
+                VideoAudioFocusManager.AudioFocusProfile.NATURAL_STEREO
+            VideoAudioFocusManager.AudioFocusProfile.NATURAL_STEREO ->
+                VideoAudioFocusManager.AudioFocusProfile.VOICE_FOCUS
+        }
+        activeAudioDspTag = audioFocusProfile.shortLabel
+        refreshVisualState()
+        syncHardwareCapabilities()
+        Toast.makeText(this, "Ses Modu: ${audioFocusProfile.label}", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshVisualState() {
@@ -1498,6 +1744,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
         drawerMirrorChip.visibility = if (isFront) View.VISIBLE else View.GONE
         drawerSelfieIllumChip.visibility = if (isFront && !isVideoMode) View.VISIBLE else View.GONE
+        drawerAudioFocusChip.visibility = if (isVideoMode) View.VISIBLE else View.GONE
         lensPillBar.visibility = if (!isFront) View.VISIBLE else View.GONE
 
         if (isProDrawerOpen) {
@@ -1522,7 +1769,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
         if (isVideoMode) {
             rightQuickIcon.visibility = View.GONE
-            rightQuickText.text = if (use4kVideo) "4K • ${selectedFps}" else "FHD • ${selectedFps}"
+            rightQuickText.text = audioFocusProfile.shortLabel
         } else if (isFront) {
             rightQuickIcon.visibility = View.GONE
             rightQuickText.text = when (selfieIllumMode) {
@@ -1564,6 +1811,15 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         drawerSelfieIllumChip.background = M3eTheme.roundedRect(
             this,
             if (illumActive) M3eTheme.RAW_ACCENT else M3eTheme.SURFACE_DARK,
+            15
+        )
+
+        drawerAudioFocusChip.text = "Mikrofon: ${audioFocusProfile.shortLabel}"
+        val voiceActive = (audioFocusProfile != VideoAudioFocusManager.AudioFocusProfile.NATURAL_STEREO)
+        drawerAudioFocusChip.setTextColor(if (voiceActive) M3eTheme.ON_RAW_ACCENT else M3eTheme.TEXT_PRIMARY)
+        drawerAudioFocusChip.background = M3eTheme.roundedRect(
+            this,
+            if (voiceActive) M3eTheme.RAW_ACCENT else M3eTheme.SURFACE_DARK,
             15
         )
 
@@ -1824,7 +2080,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             setOnClickListener {
                 Toast.makeText(
                     this@HardwareAutoCameraActivity,
-                    "Faz 9A • Hibrit Gece & Anti-Flare • Selfie Illumination 4500K • Canlı Düşük Işık Algılama.",
+                    "Faz 9B • 360° Stabil Video + Ses Odağı (Voice Focus DSP) + Düşük Işık Video NR + 48Mbps 4K60.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -1959,6 +2215,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             activeColor = M3eTheme.PRIMARY_CONTAINER
         ) { progress, fromUser ->
             if (fromUser) {
+                userManuallyAdjustedEv = true
                 val cam = camera
                 val state = cam?.cameraInfo?.exposureState
                 if (cam != null && state != null && state.isExposureCompensationSupported) {
@@ -2061,8 +2318,23 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         }
         extraChipRow.addView(
             drawerSelfieIllumChip,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, M3eTheme.dp(this, 30)).apply {
+                marginEnd = M3eTheme.dp(this@HardwareAutoCameraActivity, 8)
+            }
+        )
+
+        drawerAudioFocusChip = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(M3eTheme.dp(this@HardwareAutoCameraActivity, 12), 0, M3eTheme.dp(this@HardwareAutoCameraActivity, 12), 0)
+            setOnClickListener { cycleAudioFocusProfile() }
+        }
+        extraChipRow.addView(
+            drawerAudioFocusChip,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, M3eTheme.dp(this, 30))
         )
+
         proDrawerCard.addView(extraChipRow)
 
         viewfinderContainer.addView(
@@ -2129,7 +2401,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             setPadding(M3eTheme.dp(this@HardwareAutoCameraActivity, 36), 0, M3eTheme.dp(this@HardwareAutoCameraActivity, 36), 0)
         }
 
-        val galleryBtn = FrameLayout(this).apply {
+        galleryBtnFrame = FrameLayout(this).apply {
             background = M3eTheme.roundedRect(this@HardwareAutoCameraActivity, M3eTheme.SURFACE_DARK, 16, M3eTheme.STROKE_SUBTLE, 1)
             M3eTheme.clipRounded(this, 16)
 
@@ -2153,7 +2425,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
             setOnClickListener { M3eTheme.openLatestOrGallery(this@HardwareAutoCameraActivity) }
         }
-        shutterRow.addView(galleryBtn, LinearLayout.LayoutParams(M3eTheme.dp(this, 50), M3eTheme.dp(this, 50)))
+        shutterRow.addView(galleryBtnFrame, LinearLayout.LayoutParams(M3eTheme.dp(this, 50), M3eTheme.dp(this, 50)))
 
         shutterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
@@ -2183,7 +2455,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
         shutterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
-        val flipBtn = FrameLayout(this).apply {
+        flipBtnFrame = FrameLayout(this).apply {
             background = M3eTheme.roundedRect(this@HardwareAutoCameraActivity, M3eTheme.SURFACE_DARK, 16)
             addView(
                 ImageView(this@HardwareAutoCameraActivity).apply {
@@ -2203,7 +2475,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 bindCurrentMode()
             }
         }
-        shutterRow.addView(flipBtn, LinearLayout.LayoutParams(M3eTheme.dp(this, 50), M3eTheme.dp(this, 50)))
+        shutterRow.addView(flipBtnFrame, LinearLayout.LayoutParams(M3eTheme.dp(this, 50), M3eTheme.dp(this, 50)))
 
         bottomDeck.addView(
             shutterRow,
@@ -2315,8 +2587,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             addView(rightQuickText)
             setOnClickListener {
                 if (isVideoMode) {
-                    use4kVideo = !use4kVideo
-                    bindCurrentMode()
+                    cycleAudioFocusProfile()
                 } else if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
                     selfieIllumMode = when (selfieIllumMode) {
                         SelfieIllumMode.AUTO -> SelfieIllumMode.ON
@@ -2350,7 +2621,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
         rootFrame.addView(rootLayout)
 
-        // Selfie Illumination 4500K Doğal Stüdyo Ekran Işığı Katmanı
         selfieIllumOverlay = View(this).apply {
             setBackgroundColor(Color.parseColor("#FFF4E4"))
             visibility = View.GONE

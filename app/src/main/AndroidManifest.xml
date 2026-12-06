@@ -217,7 +217,8 @@
             android:name="app.grapheneos.camera.isp.NaturalRawCameraActivity"
             android:exported="false"
             android:screenOrientation="portrait"
-            android:theme="@style/Theme.AppCompat.NoActionBar" />
+            android:theme="@style/Theme.AppCompat.NoActionBar"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
 
         <provider
             android:name="app.grapheneos.camera.isp.NaturalRawUiInjectorProvider"
@@ -229,7 +230,8 @@
             android:name="app.grapheneos.camera.isp.HardwareAutoCameraActivity"
             android:exported="false"
             android:screenOrientation="portrait"
-            android:theme="@style/Theme.AppCompat.NoActionBar" />
+            android:theme="@style/Theme.AppCompat.NoActionBar"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
 
     </application>
 
