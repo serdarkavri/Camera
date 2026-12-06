@@ -8,7 +8,7 @@ content = content.replace("compileSdk = 37", "compileSdk = 36")
 content = content.replace("targetSdk = 37", "targetSdk = 36")
 content = content.replace('buildToolsVersion = "37.0.0"', 'buildToolsVersion = "36.0.0"')
 
-ndk_home = os.environ.get("ANDROID_NDK_LATEST_HOME", "")
+ndk_home = os.environ.get("ANDROID_NDK_ROOT", "")
 if ndk_home:
     ndk_ver = os.path.basename(ndk_home.rstrip("/"))
     content = content.replace('ndkVersion = "30.0.16248370"', f'ndkVersion = "{ndk_ver}"')
