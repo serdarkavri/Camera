@@ -22,11 +22,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK Platform & Accept Licenses
+      - name: Install Android SDK 37 (Stable or Preview Channel)
         run: |
           SDK_MGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDK_MGR" --licenses > /dev/null 2>&1 || true
-          "$SDK_MGR" --install "platforms;android-37" "build-tools;37.0.0"
+          PLAT_PKG=$("$SDK_MGR" --list --channel=3 | grep -oE 'platforms;android-37[^ ]*' | head -n 1)
+          BT_PKG=$("$SDK_MGR" --list --channel=3 | grep -oE 'build-tools;37[^ ]*' | tail -n 1)
+          echo "Resolved SDK packages: $PLAT_PKG | $BT_PKG"
+          "$SDK_MGR" --install --channel=3 "$PLAT_PKG" "$BT_PKG"
 
       - name: Setup Rust Toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
