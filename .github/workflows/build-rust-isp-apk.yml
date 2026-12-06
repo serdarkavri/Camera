@@ -1,4 +1,4 @@
-name: Build GrapheneOS Camera + Rust ISP APK
+name: Build & Release GrapheneOS Camera + Rust ISP APK
 
 on:
   push:
@@ -7,9 +7,12 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
-    name: Compile Rust ISP (arm64-v8a) & Assemble Debug APK
+    name: Compile Rust ISP (arm64-v8a) & Publish APK Release
     runs-on: ubuntu-latest
 
     steps:
@@ -58,9 +61,25 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
 
+      - name: Rename APK for Release
+        run: |
+          mkdir -p release_assets
+          cp app/build/outputs/apk/debug/*.apk release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
+
       - name: Upload S25 Ultra Rust ISP APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: GrapheneOS-Camera-RustISP-S25Ultra-debug
-          path: app/build/outputs/apk/debug/*.apk
+          path: release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
           retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.3.0-rust-isp-build-${{ github.run_number }}
+          name: "GrapheneOS Camera + Rust ISP v0.3.0 (Build #${{ github.run_number }})"
+          body_path: README.md
+          files: release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
