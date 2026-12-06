@@ -20,7 +20,6 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -38,7 +37,7 @@ import java.util.Locale
 class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     companion object {
-        private const val TAG = "M3eNaturalRaw"
+        private const val TAG = "M3eNaturalRawApex"
         private const val REQ_CAMERA_PERM = 4001
     }
 
@@ -61,9 +60,9 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var galleryVideoBadge: ImageView
 
     private lateinit var shutterOuter: FrameLayout
+    private lateinit var shutterRing: M3eShutterRingView
     private lateinit var shutterInner: FrameLayout
     private lateinit var shutterIcon: ImageView
-    private lateinit var captureProgress: ProgressBar
 
     private lateinit var tuneToggleBtn: FrameLayout
     private lateinit var tuneToggleIcon: ImageView
@@ -75,13 +74,14 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var isProDrawerOpen = true
 
     private var currentEv: Float = 0.0f
-    private var currentDenoise: Float = 0.45f
+    private var currentDenoise: Float = 0.30f
     private var saveDngEnabled: Boolean = true
     private var lut3dEnabled: Boolean = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        M3eTheme.enableHighRefreshRate(this)
         hybridManager = HybridCameraModeManager(this)
         setContentView(buildMaterialExpressiveRawUi())
 
@@ -96,6 +96,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        M3eTheme.enableHighRefreshRate(this)
         M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
         if (isSurfaceReady && hasCameraPermission()) {
             startRawPreview(surfaceView.holder.surface)
@@ -145,7 +146,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun startRawPreview(surface: Surface) {
-        statusText.text = "Rust ISP v2.0 başlatılıyor..."
+        statusText.text = "Rust ISP Apex başlatılıyor..."
         uiScope.launch {
             val result = hybridManager.switchToNaturalRawMode(surface)
             result.onSuccess { profile ->
@@ -153,7 +154,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val rawSize = profile.bestRawSize()
                 statusText.text = "RUST ISP • ${profile.colorFilterArrangement} • ${rawSize?.width ?: 0}×${rawSize?.height ?: 0}"
             }.onFailure { err ->
-                Log.e(TAG, "Natural RAW başlatılamadı", err)
+                Log.e(TAG, "Natural RAW baslatilamadi", err)
                 statusText.text = "RAW hatası: ${err.message}"
                 Toast.makeText(this@NaturalRawCameraActivity, "RAW ISP hatası: ${err.message}", Toast.LENGTH_LONG).show()
             }
@@ -181,19 +182,17 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
         syncControllerParams()
         isCapturing = true
         shutterOuter.isEnabled = false
-        shutterInner.alpha = 0.5f
-        shutterIcon.visibility = View.GONE
-        captureProgress.visibility = View.VISIBLE
-        statusText.text = "3-Kare RAW Burst işleniyor..."
+        shutterOuter.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90L).start()
+        shutterRing.startProcessingSpin()
+        statusText.text = "Rust 3-Kare RAW işleniyor..."
 
         val rotDeg = getDisplayRotationDegrees()
         uiScope.launch {
             val result = controller.captureNaturalRawPhoto(rotDeg)
             isCapturing = false
             shutterOuter.isEnabled = true
-            shutterInner.alpha = 1.0f
-            shutterIcon.visibility = View.VISIBLE
-            captureProgress.visibility = View.GONE
+            shutterRing.stopAndHide()
+            shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
 
             result.onSuccess { saved ->
                 M3eLaunchGuard.lastCapturedUri = saved.jpegUri
@@ -203,7 +202,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val msStr = String.format(Locale.US, "%.0f", saved.ispProcessingTimeMs)
                 statusText.text = "Kaydedildi • $fmt • ${msStr} ms"
             }.onFailure { err ->
-                Log.e(TAG, "RAW çekim hatası", err)
+                Log.e(TAG, "RAW cekim hatasi", err)
                 statusText.text = "Çekim hatası"
                 Toast.makeText(this@NaturalRawCameraActivity, "Hata: ${err.message}", Toast.LENGTH_LONG).show()
             }
@@ -275,7 +274,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
         }
 
-        // ==================== 1. ÜST ÇUBUK ====================
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -308,7 +306,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             setOnClickListener {
                 Toast.makeText(
                     this@NaturalRawCameraActivity,
-                    "Rust ISP v2.0 • Gr/Gb Eşitlemeli MHC Demosaic + Çift Ölçekli Chroma Denoise + İnsan Gözü Renk Bilimi.",
+                    "Rust ISP Apex • Düşük bellek & hızlı NEON denoise + 120Hz arayüz.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -320,7 +318,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
-        // ==================== 2. YUVARLATILMIŞ VİZÖR ALANI ====================
         val viewfinderContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0A0B0E"))
             M3eTheme.clipRounded(this, 26)
@@ -369,9 +366,9 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val dnRefs = M3eTheme.createAlignedSliderRow(
             context = this,
             label = "DENOISE",
-            initialValue = "0.45",
+            initialValue = "0.30",
             max = 100,
-            progress = 45,
+            progress = 30,
             activeColor = M3eTheme.PRIMARY_CONTAINER
         ) { progress, _ ->
             currentDenoise = progress / 100f
@@ -471,7 +468,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         )
 
-        // ==================== 3. ALT KONTROL PANELİ ====================
         bottomDeck = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(M3eTheme.BG_PURE_BLACK)
@@ -528,12 +524,10 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 shutterInner,
                 FrameLayout.LayoutParams(M3eTheme.dp(this@NaturalRawCameraActivity, 60), M3eTheme.dp(this@NaturalRawCameraActivity, 60), Gravity.CENTER)
             )
-            captureProgress = ProgressBar(this@NaturalRawCameraActivity).apply {
-                visibility = View.GONE
-            }
+            shutterRing = M3eShutterRingView(this@NaturalRawCameraActivity)
             addView(
-                captureProgress,
-                FrameLayout.LayoutParams(M3eTheme.dp(this@NaturalRawCameraActivity, 30), M3eTheme.dp(this@NaturalRawCameraActivity, 30), Gravity.CENTER)
+                shutterRing,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
             )
             setOnClickListener { triggerRawCapture() }
         }

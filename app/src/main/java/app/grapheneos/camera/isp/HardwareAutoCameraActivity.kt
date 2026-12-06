@@ -1,7 +1,6 @@
 package app.grapheneos.camera.isp
 
 import android.Manifest
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
@@ -9,16 +8,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Paint
 import android.graphics.PointF
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
-import android.graphics.RadialGradient
-import android.graphics.Rect
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -39,7 +31,6 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -48,7 +39,6 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -76,6 +66,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,13 +76,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
 
 @SuppressLint("UnsafeOptInUsageError")
 class HardwareAutoCameraActivity : AppCompatActivity() {
 
     companion object {
-        private const val TAG = "M3eHardwareUltimate"
+        private const val TAG = "M3eHardwareApex"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -121,6 +111,10 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var recTimerBadge: TextView
 
+    private lateinit var stabilityPill: LinearLayout
+    private lateinit var stabilityDot: View
+    private lateinit var stabilityText: TextView
+
     private lateinit var proDrawerCard: LinearLayout
     private lateinit var evRowContainer: LinearLayout
     private lateinit var evSeekBar: SeekBar
@@ -135,10 +129,12 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private lateinit var galleryVideoBadge: ImageView
 
     private lateinit var shutterOuter: FrameLayout
+    private lateinit var shutterRing: M3eShutterRingView
     private lateinit var shutterInner: FrameLayout
     private lateinit var shutterIcon: ImageView
 
     private lateinit var modeCarouselRow: LinearLayout
+    private var carouselBuiltForVideo: Boolean? = null
     private val photoModeChips = mutableMapOf<PhotoSubMode, TextView>()
     private val videoFpsChips = mutableMapOf<Int, TextView>()
     private val drawerFpsChips = mutableMapOf<Int, TextView>()
@@ -153,6 +149,8 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private lateinit var rightQuickPill: LinearLayout
     private lateinit var rightQuickIcon: ImageView
     private lateinit var rightQuickText: TextView
+
+    private lateinit var motionMonitor: MotionStabilityMonitor
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
@@ -173,7 +171,11 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     private var isRecording: Boolean = false
     private var isCapturingPhoto: Boolean = false
     private var recStartMs: Long = 0L
-    private var zoomAnimator: ValueAnimator? = null
+
+    // Dokunarak odaklanan normalize koordinat (Portre modunda yüz yoksa tam bu nesneye odaklanır)
+    private var lastFocusNormX: Float = 0.5f
+    private var lastFocusNormY: Float = 0.48f
+    private var hasUserTapFocus: Boolean = false
 
     private val processingExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -189,6 +191,12 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        M3eTheme.enableHighRefreshRate(this)
+        motionMonitor = MotionStabilityMonitor(this).apply {
+            onStabilityUpdate = { score, label ->
+                runOnUiThread { updateStabilityBadge(score, label) }
+            }
+        }
         applyInitialModeFromIntent()
         setContentView(buildMaterialExpressiveUi())
 
@@ -205,16 +213,44 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        M3eTheme.enableHighRefreshRate(this)
         M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
+        updateMotionSensorState()
+    }
+
+    override fun onPause() {
+        motionMonitor.stop()
+        super.onPause()
     }
 
     override fun onDestroy() {
-        zoomAnimator?.cancel()
+        motionMonitor.stop()
         mainHandler.removeCallbacksAndMessages(null)
         activeRecording?.stop()
         activeRecording = null
         processingExecutor.shutdown()
         super.onDestroy()
+    }
+
+    private fun updateMotionSensorState() {
+        if (!isVideoMode && photoSubMode == PhotoSubMode.NIGHT) {
+            motionMonitor.start()
+            stabilityPill.visibility = View.VISIBLE
+        } else {
+            motionMonitor.stop()
+            stabilityPill.visibility = View.GONE
+        }
+    }
+
+    private fun updateStabilityBadge(score: Float, label: String) {
+        if (stabilityPill.visibility != View.VISIBLE || isCapturingPhoto) return
+        val dotColor = when {
+            score >= 0.82f -> M3eTheme.STABILITY_GOOD
+            score >= 0.56f -> M3eTheme.STABILITY_WARN
+            else -> M3eTheme.STABILITY_BAD
+        }
+        stabilityDot.background = M3eTheme.circle(this, dotColor)
+        stabilityText.text = label
     }
 
     private fun applyInitialModeFromIntent() {
@@ -262,7 +298,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun initCameraStack() {
-        statusText.text = "S25 Ultra HAL başlatılıyor..."
+        statusText.text = "S25 Ultra HAL hazırlanıyor..."
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             try {
@@ -273,20 +309,44 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                     try {
                         extensionsManager = extFuture.get()
                     } catch (e: Exception) {
-                        Log.w(TAG, "ExtensionsManager yüklenemedi, dahili hesaplamalı motor aktif", e)
+                        Log.w(TAG, "ExtensionsManager kullanilamadi, Rust motoru aktif", e)
                     }
                     bindCurrentMode()
                 }, ContextCompat.getMainExecutor(this))
             } catch (e: Exception) {
-                Log.e(TAG, "CameraProvider başlatılamadı", e)
+                Log.e(TAG, "CameraProvider baslatilamadi", e)
                 statusText.text = "Kamera hatası"
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
     /**
-     * S25 Ultra sensörünün desteklediği en yakın 12MP / 50MP / 200MP JPEG çıkış boyutunu bulur.
+     * Önizlemede sağa-sola kaydırırken FPS düşmesini önlemek için sensörün desteklediği
+     * en akıcı FPS aralığını (30-60 veya 30-30) seçer.
      */
+    private fun pickSmoothPreviewFpsRange(): Range<Int>? {
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            for (id in cm.cameraIdList) {
+                val chars = cm.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) != targetFacing) continue
+                val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: continue
+                // Öncelik: 30..60 -> 30..30 -> tabanı en yüksek 30+ aralık
+                ranges.firstOrNull { it.lower == 30 && it.upper >= 60 }?.let { return it }
+                ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
+                return ranges.filter { it.upper >= 30 }.maxByOrNull { it.lower * 100 + it.upper }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun findBestResolutionForTier(tier: ResolutionTier): Size? {
         return try {
             val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -329,7 +389,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 bestSize
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Çözünürlük sorgusu başarısız", e)
+            Log.w(TAG, "Cozunurluk sorgusu basarisiz", e)
             null
         }
     }
@@ -342,16 +402,12 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             .requireLensFacing(lensFacing)
             .build()
 
-        // Sadece 12MP standart modda donanım extension dene; aksi halde bizim gerçek çok kareli / bokeh motorumuz çalışır
-        val desiredExt = if (isVideoMode || resolutionTier != ResolutionTier.MP_12) {
-            ExtensionMode.NONE
+        // Gece ve Portre modlarında kendi Rust Apex motorumuzu kullanıyoruz (her cihaz/pakette %100 çalışır).
+        // HDR modunda Samsung HAL HDR uzantısı varsa onu kullanır.
+        val desiredExt = if (!isVideoMode && resolutionTier == ResolutionTier.MP_12 && photoSubMode == PhotoSubMode.HDR) {
+            ExtensionMode.HDR
         } else {
-            when (photoSubMode) {
-                PhotoSubMode.NIGHT -> ExtensionMode.NIGHT
-                PhotoSubMode.PORTRAIT -> ExtensionMode.BOKEH
-                PhotoSubMode.HDR -> ExtensionMode.HDR
-                PhotoSubMode.PHOTO -> ExtensionMode.NONE
-            }
+            ExtensionMode.NONE
         }
 
         val usingHalExt = desiredExt != ExtensionMode.NONE &&
@@ -367,6 +423,10 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         val previewExt = Camera2Interop.Extender(previewBuilder)
 
         if (!usingHalExt) {
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
             if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -378,7 +438,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                     Range(selectedFps, selectedFps)
                 )
-                // Süper Sabit (Preview + Record OIS+EIS) video sabitleme
                 val stabMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
                 } else {
@@ -388,6 +447,14 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     stabMode
                 )
+            } else if (photoSubMode != PhotoSubMode.NIGHT) {
+                // Önizlemede sağa sola kaydırırken FPS düşmesini engelleyen akıcı 30-60 FPS taban kilidi
+                pickSmoothPreviewFpsRange()?.let { fpsRange ->
+                    previewExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                        fpsRange
+                    )
+                }
             }
         }
 
@@ -409,7 +476,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                     .setQualitySelector(QualitySelector.fromOrderedList(qualities))
                     .build()
 
-                // Video ön kamera ayna kilidi: frontMirrorEnabled=false ise yazılar asla ters kaydolmaz!
                 val mirrorSetting = if (frontMirrorEnabled) {
                     MirrorMode.MIRROR_MODE_ON_FRONT_ONLY
                 } else {
@@ -424,11 +490,22 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 camera = provider.bindToLifecycle(this, finalSelector, preview, videoCapture)
             } else {
                 videoCapture = null
+                // Gece modunda hızlı 5 kare yakalamak (nefes hareketini sıfırlamak) için MINIMIZE_LATENCY;
+                // Fotoğraf/Portre/Telefoto modlarında maksimum donanım detayı için MAXIMIZE_QUALITY.
+                val capMode = if (photoSubMode == PhotoSubMode.NIGHT) {
+                    ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                } else {
+                    ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+                }
                 val capBuilder = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setCaptureMode(capMode)
                     .setJpegQuality(97)
 
-                val targetSize = findBestResolutionForTier(resolutionTier)
+                val targetSize = if (photoSubMode == PhotoSubMode.NIGHT || photoSubMode == PhotoSubMode.PORTRAIT) {
+                    findBestResolutionForTier(ResolutionTier.MP_12)
+                } else {
+                    findBestResolutionForTier(resolutionTier)
+                }
                 if (targetSize != null) {
                     val resSelector = ResolutionSelector.Builder()
                         .setResolutionStrategy(
@@ -455,6 +532,24 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                         CaptureRequest.NOISE_REDUCTION_MODE,
                         CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
                     )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.SHADING_MODE,
+                        CaptureRequest.SHADING_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.HOT_PIXEL_MODE,
+                        CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.DISTORTION_CORRECTION_MODE,
+                            CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                        )
+                    }
                     if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                         capExt.setCaptureRequestOption(
                             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -468,10 +563,11 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             }
 
             syncHardwareCapabilities(usingHalExt)
-            applyZoomSmoothly(selectedZoom, animate = false)
+            applyOpticalZoomInstant(selectedZoom, animateChip = false)
+            updateMotionSensorState()
             refreshVisualState()
         } catch (e: Exception) {
-            Log.e(TAG, "Kamera bağlama hatası", e)
+            Log.e(TAG, "Kamera baglama hatasi", e)
             statusText.text = "Mod başlatılamadı"
             Toast.makeText(this, "Mod başlatılamadı: ${e.message}", Toast.LENGTH_SHORT).show()
         }
@@ -495,58 +591,60 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
         val engineTag = when {
             isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps • OIS+EIS"
-            usingHalExt -> "${photoSubMode.label} • HAL"
-            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 4-Kare HDR+"
-            photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Alan Derinliği"
+            usingHalExt -> "HDR • HAL"
+            photoSubMode == PhotoSubMode.NIGHT -> "Gece • Rust 5-Kare Apex"
+            photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Optik Bokeh"
             else -> "${photoSubMode.label} • ${resolutionTier.label}"
         }
         statusText.text = engineTag
     }
 
     /**
-     * Lensler arası pürüzsüz ve kararlı geçiş (.6x • 1x • 3x • 5x).
-     * Sensörün gerçek minZoomRatio / maxZoomRatio sınırlarına kilitlenerek atlama veya donma yapmaz.
+     * Anlık, FPS düşüşsüz optik lens geçişi:
+     * - S25 Ultra HAL'ın 3x ve 5x'te dijital kırpmada kalmaması için 3.05x ve 5.05x optik eşiğini geçer.
+     * - CaptureSession'ı boğmadan tek seferde setZoomRatio çağırır; yalnızca çipte GPU zıplaması yapar.
      */
-    private fun applyZoomSmoothly(requestedZoom: Float, animate: Boolean = true) {
+    private fun applyOpticalZoomInstant(requestedZoom: Float, animateChip: Boolean = true) {
         val cam = camera ?: return
         val zState = cam.cameraInfo.zoomState.value
         val minZ = zState?.minZoomRatio ?: 0.6f
         val maxZ = zState?.maxZoomRatio ?: 10.0f
 
-        val resolvedTarget = if (requestedZoom < 0.85f) {
-            minZ.coerceAtMost(1.0f)
-        } else {
-            requestedZoom.coerceIn(minZ, maxZ)
+        val opticalTarget = when {
+            requestedZoom < 0.85f -> minZ.coerceAtMost(1.0f)
+            abs(requestedZoom - 3.0f) < 0.12f -> 3.05f.coerceIn(minZ, maxZ)
+            abs(requestedZoom - 5.0f) < 0.12f -> 5.05f.coerceIn(minZ, maxZ)
+            else -> requestedZoom.coerceIn(minZ, maxZ)
         }
 
-        val startZoom = zState?.zoomRatio ?: selectedZoom
-        selectedZoom = resolvedTarget
+        selectedZoom = opticalTarget
+        cam.cameraControl.setZoomRatio(opticalTarget)
         refreshLensChips()
 
-        zoomAnimator?.cancel()
-        if (!animate || abs(startZoom - resolvedTarget) < 0.02f) {
-            cam.cameraControl.setZoomRatio(resolvedTarget)
-            return
-        }
-
-        zoomAnimator = ValueAnimator.ofFloat(startZoom, resolvedTarget).apply {
-            duration = 210L
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { anim ->
-                val v = (anim.animatedValue as Float).coerceIn(minZ, maxZ)
-                camera?.cameraControl?.setZoomRatio(v)
+        if (animateChip) {
+            lensButtons.entries.firstOrNull { (z, _) ->
+                if (z < 0.85f) selectedZoom < 0.85f else abs(z - selectedZoom) < 0.35f
+            }?.value?.let { chip ->
+                chip.scaleX = 0.86f
+                chip.scaleY = 0.86f
+                chip.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
             }
-            start()
         }
     }
 
     private fun handleTapToFocus(x: Float, y: Float) {
         val cam = camera ?: return
+        val w = viewfinderContainer.width.coerceAtLeast(1)
+        val h = viewfinderContainer.height.coerceAtLeast(1)
+        lastFocusNormX = (x / w.toFloat()).coerceIn(0.10f, 0.90f)
+        lastFocusNormY = (y / h.toFloat()).coerceIn(0.10f, 0.90f)
+        hasUserTapFocus = true
+
         val point = previewView.meteringPointFactory.createPoint(x, y)
         val action = FocusMeteringAction.Builder(
             point,
             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB
-        ).setAutoCancelDuration(4, TimeUnit.SECONDS).build()
+        ).setAutoCancelDuration(5, TimeUnit.SECONDS).build()
         cam.cameraControl.startFocusAndMetering(action)
         showFocusRing(x, y)
     }
@@ -564,12 +662,12 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         focusRing.animate()
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(160L)
+            .setDuration(150L)
             .withEndAction {
                 focusRing.animate()
                     .alpha(0f)
                     .setStartDelay(850L)
-                    .setDuration(260L)
+                    .setDuration(240L)
                     .withEndAction { focusRing.visibility = View.GONE }
                     .start()
             }
@@ -578,6 +676,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
     private fun switchToRawIspMode() {
         if (isRecording) stopVideoRecording()
+        motionMonitor.stop()
         cameraProvider?.unbindAll()
         startActivity(Intent(this, NaturalRawCameraActivity::class.java))
         M3eTheme.disableTransition(this)
@@ -589,9 +688,9 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             if (isRecording) stopVideoRecording() else startVideoRecording()
         } else {
             when (photoSubMode) {
-                PhotoSubMode.NIGHT -> captureComputationalNightPhoto()
-                PhotoSubMode.PORTRAIT -> captureComputationalPortraitPhoto()
-                else -> captureStandardHardwarePhoto()
+                PhotoSubMode.NIGHT -> captureRustApexNightPhoto()
+                PhotoSubMode.PORTRAIT -> captureRustPortraitPhoto()
+                else -> captureHardwarePhotoWithTelephotoOpt()
             }
         }
     }
@@ -617,6 +716,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         }
         runOnUiThread {
             isCapturingPhoto = false
+            shutterRing.stopAndHide()
             shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
             statusText.text = "Kaydedildi • $label"
             M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
@@ -630,7 +730,10 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         val rot = image.imageInfo.rotationDegrees
         image.close()
 
-        var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         val needFlip = (lensFacing == CameraSelector.LENS_FACING_FRONT && frontMirrorEnabled)
         if (rot != 0 || needFlip) {
             val m = Matrix()
@@ -644,13 +747,64 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     }
 
     /**
-     * Standart / HDR / Yüksek Çözünürlük (12MP / 50MP / 200MP) Fotoğraf Çekimi
+     * Standart / HDR / 3x-5x Telefoto Çekim:
+     * 3x ve 5x optik zoomda Rust optik netlik & sis temizleme geçişi uygular (cam gibi keskinlik).
      */
-    private fun captureStandardHardwarePhoto() {
+    private fun captureHardwarePhotoWithTelephotoOpt() {
         if (isCapturingPhoto) return
         val cap = imageCapture ?: return
+        val isTelephoto = (lensFacing == CameraSelector.LENS_FACING_BACK && selectedZoom >= 2.7f && resolutionTier == ResolutionTier.MP_12)
+
+        if (isTelephoto && RustComputationalBridge.isNativeReady) {
+            isCapturingPhoto = true
+            shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+            shutterRing.startProcessingSpin()
+            statusText.text = "${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Netleştirme..."
+
+            cap.takePicture(
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        val bmp = decodeOrientedBitmap(image)
+                        processingExecutor.execute {
+                            try {
+                                val w = bmp.width
+                                val h = bmp.height
+                                val directBuf = ByteBuffer.allocateDirect(w * h * 4)
+                                bmp.copyPixelsToBuffer(directBuf)
+                                directBuf.rewind()
+                                RustComputationalBridge.enhanceTelephotoInPlace(directBuf, w, h, 0.72f)
+                                directBuf.rewind()
+                                bmp.copyPixelsFromBuffer(directBuf)
+                                val baos = ByteArrayOutputStream()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 97, baos)
+                                bmp.recycle()
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                saveJpegBytesToGallery(baos.toByteArray(), "S25U_TELE_$ts.jpg", "Telefoto Net")
+                            } catch (e: Exception) {
+                                bmp.recycle()
+                                runOnUiThread {
+                                    isCapturingPhoto = false
+                                    shutterRing.stopAndHide()
+                                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        isCapturingPhoto = false
+                        shutterRing.stopAndHide()
+                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    }
+                }
+            )
+            return
+        }
+
+        // 0.6x / 1x / 50MP / 200MP doğrudan yüksek kaliteli donanım kaydı
         isCapturingPhoto = true
-        shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90L).start()
+        shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
 
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val filename = "S25U_${photoSubMode.name}_${resolutionTier.label}_$ts.jpg"
@@ -676,7 +830,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                     isCapturingPhoto = false
-                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
                     output.savedUri?.let {
                         M3eLaunchGuard.lastCapturedUri = it
                         M3eLaunchGuard.lastCapturedIsVideo = false
@@ -687,8 +841,8 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
 
                 override fun onError(exception: ImageCaptureException) {
                     isCapturingPhoto = false
-                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
-                    Log.e(TAG, "Fotoğraf çekim hatası", exception)
+                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                    Log.e(TAG, "Fotograf cekim hatasi", exception)
                     Toast.makeText(this@HardwareAutoCameraActivity, "Hata: ${exception.message}", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -696,326 +850,223 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
     }
 
     /**
-     * Gerçek Çok Kareli Gece Modu (4-Frame Computational Night Stacking + Shadow Lift):
-     * Samsung HAL custom paket adına Night uzantısını kapatsa bile 4 kare yakalayıp
-     * piksel düzeyinde birleştirir, düşük ışık gürültüsünü temizler ve gölgeleri aydınlatır.
+     * Piyasanın En Kralı Gece Modu (Rust 5-Kare Akışlı Piramit+Karo Hizalama + IMU Nefes/Titreme Koruması):
+     * - Deklanşörde 120Hz GPU ilerleme halkası çalışır.
+     * - Her kare yakalandığı anda tek yeniden kullanılabilir DirectByteBuffer ile Rust'a aktarılır ve
+     *   Java Bitmap anında serbest bırakılır (sıfır bellek şişmesi, sıfır GC takılması).
+     * - Nefes veya ani el hareketi anında IMU sensörü o kareye düşük ağırlık verir; Rust en net
+     *   referans kareye göre 64x64 karoları hizalayıp hayalet/çift kenarları tamamen reddeder.
      */
-    private fun captureComputationalNightPhoto() {
+    private fun captureRustApexNightPhoto() {
         if (isCapturingPhoto) return
         val cap = imageCapture ?: return
+        if (!RustComputationalBridge.isNativeReady) {
+            captureHardwarePhotoWithTelephotoOpt()
+            return
+        }
+
         isCapturingPhoto = true
-        shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90L).start()
-        statusText.text = "Gece Modu • 4 Kare Birleştiriliyor..."
+        shutterOuter.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90L).start()
+        shutterRing.startCaptureProgress()
 
-        val frameCount = 4
-        val frames = mutableListOf<Bitmap>()
-        val completed = AtomicInteger(0)
+        val totalFrames = 5
+        val capturedCount = AtomicInteger(0)
+        var sessionHandle = 0L
+        var sessionW = 0
+        var sessionH = 0
+        var reusableBuf: ByteBuffer? = null
 
-        fun captureNextFrame() {
-            cap.takePicture(
-                ContextCompat.getMainExecutor(this),
-                object : ImageCapture.OnImageCapturedCallback() {
-                    override fun onCaptureSuccess(image: ImageProxy) {
-                        val bmp = decodeOrientedBitmap(image)
-                        frames.add(bmp)
-                        val done = completed.incrementAndGet()
-                        statusText.text = "Gece Modu • Kare $done/$frameCount"
-                        if (done < frameCount) {
-                            captureNextFrame()
-                        } else {
+        fun abortAndReset(msg: String) {
+            processingExecutor.execute {
+                if (sessionHandle != 0L) {
+                    RustComputationalBridge.nightAbortSession(sessionHandle)
+                    sessionHandle = 0L
+                }
+            }
+            runOnUiThread {
+                isCapturingPhoto = false
+                shutterRing.stopAndHide()
+                shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                statusText.text = msg
+            }
+        }
+
+        fun fireNextNightFrame() {
+            // Nefes zirvesinde kısa bekleme (en fazla 180ms) — sakin pencerede yakala
+            val waitDelay = if (motionMonitor.stabilityScore < 0.50f) 110L else 0L
+            mainHandler.postDelayed({
+                val frameStability = motionMonitor.stabilityScore
+                cap.takePicture(
+                    ContextCompat.getMainExecutor(this),
+                    object : ImageCapture.OnImageCapturedCallback() {
+                        override fun onCaptureSuccess(image: ImageProxy) {
+                            val idx = capturedCount.incrementAndGet()
+                            shutterRing.updateCaptureProgress(idx.toFloat() / totalFrames.toFloat())
+                            statusText.text = "Gece Modu • Sabit Tutun ($idx/$totalFrames)"
+
+                            val bmp = decodeOrientedBitmap(image)
                             processingExecutor.execute {
-                                val merged = mergeNightFrames(frames)
-                                val baos = ByteArrayOutputStream()
-                                merged.compress(Bitmap.CompressFormat.JPEG, 96, baos)
-                                merged.recycle()
-                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                                saveJpegBytesToGallery(baos.toByteArray(), "S25U_NIGHT_$ts.jpg", "Gece Modu")
+                                try {
+                                    if (sessionHandle == 0L) {
+                                        sessionW = bmp.width
+                                        sessionH = bmp.height
+                                        sessionHandle = RustComputationalBridge.nightCreateSession(sessionW, sessionH)
+                                        reusableBuf = ByteBuffer.allocateDirect(sessionW * sessionH * 4)
+                                    }
+
+                                    val workingBmp = if (bmp.width == sessionW && bmp.height == sessionH) {
+                                        bmp
+                                    } else {
+                                        Bitmap.createScaledBitmap(bmp, sessionW, sessionH, true)
+                                    }
+
+                                    val buf = reusableBuf!!
+                                    buf.rewind()
+                                    workingBmp.copyPixelsToBuffer(buf)
+                                    buf.rewind()
+                                    if (workingBmp != bmp) workingBmp.recycle()
+                                    bmp.recycle()
+
+                                    RustComputationalBridge.nightAddFrame(sessionHandle, buf, frameStability)
+
+                                    if (idx >= totalFrames) {
+                                        runOnUiThread {
+                                            shutterRing.startProcessingSpin()
+                                            statusText.text = "Rust Gece İşleniyor..."
+                                        }
+                                        buf.rewind()
+                                        val ok = RustComputationalBridge.nightFinalizeAndFree(sessionHandle, buf)
+                                        sessionHandle = 0L
+                                        if (ok) {
+                                            buf.rewind()
+                                            val outBmp = Bitmap.createBitmap(sessionW, sessionH, Bitmap.Config.ARGB_8888)
+                                            outBmp.copyPixelsFromBuffer(buf)
+                                            val baos = ByteArrayOutputStream()
+                                            outBmp.compress(Bitmap.CompressFormat.JPEG, 96, baos)
+                                            outBmp.recycle()
+                                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                            saveJpegBytesToGallery(baos.toByteArray(), "S25U_NIGHT_$ts.jpg", "Gece Modu")
+                                        } else {
+                                            abortAndReset("Gece işleme hatası")
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    bmp.recycle()
+                                    Log.e(TAG, "Rust night hatasi", e)
+                                    abortAndReset("Gece işleme hatası")
+                                }
+                            }
+
+                            if (idx < totalFrames) {
+                                fireNextNightFrame()
                             }
                         }
+
+                        override fun onError(exception: ImageCaptureException) {
+                            abortAndReset("Gece çekimi kesildi")
+                        }
                     }
-
-                    override fun onError(exception: ImageCaptureException) {
-                        frames.forEach { it.recycle() }
-                        isCapturingPhoto = false
-                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
-                        statusText.text = "Gece çekimi hatası"
-                    }
-                }
-            )
+                )
+            }, waitDelay)
         }
 
-        captureNextFrame()
-    }
-
-    private fun estimateFrameShift(base: Bitmap, target: Bitmap): Pair<Int, Int> {
-        val sw = 160
-        val sh = max(90, (sw * base.height) / max(1, base.width))
-        val bSmall = Bitmap.createScaledBitmap(base, sw, sh, true)
-        val tSmall = Bitmap.createScaledBitmap(target, sw, sh, true)
-        val bPx = IntArray(sw * sh)
-        val tPx = IntArray(sw * sh)
-        bSmall.getPixels(bPx, 0, sw, 0, 0, sw, sh)
-        tSmall.getPixels(tPx, 0, sw, 0, 0, sw, sh)
-        bSmall.recycle()
-        tSmall.recycle()
-
-        val margin = 12
-        var bestDx = 0
-        var bestDy = 0
-        var bestSad = Long.MAX_VALUE
-
-        for (dy in -8..8 step 2) {
-            for (dx in -8..8 step 2) {
-                var sad = 0L
-                var y = margin
-                while (y < sh - margin) {
-                    val bRow = y * sw
-                    val tRow = (y + dy) * sw
-                    var x = margin
-                    while (x < sw - margin) {
-                        val bc = bPx[bRow + x]
-                        val tc = tPx[tRow + x + dx]
-                        val bl = ((bc shr 16) and 0xFF) + ((bc shr 8) and 0xFF) + (bc and 0xFF)
-                        val tl = ((tc shr 16) and 0xFF) + ((tc shr 8) and 0xFF) + (tc and 0xFF)
-                        sad += abs(bl - tl)
-                        x += 2
-                    }
-                    y += 2
-                }
-                if (sad < bestSad) {
-                    bestSad = sad
-                    bestDx = dx
-                    bestDy = dy
-                }
-            }
-        }
-
-        val scaleX = base.width.toFloat() / sw.toFloat()
-        val scaleY = base.height.toFloat() / sh.toFloat()
-        return Pair((bestDx * scaleX).toInt(), (bestDy * scaleY).toInt())
-    }
-
-    private fun mergeNightFrames(frames: List<Bitmap>): Bitmap {
-        val base = frames[0]
-        val w = base.width
-        val h = base.height
-        val total = w * h
-
-        val basePx = IntArray(total)
-        base.getPixels(basePx, 0, w, 0, 0, w, h)
-
-        val accR = IntArray(total)
-        val accG = IntArray(total)
-        val accB = IntArray(total)
-        val wSum = IntArray(total)
-
-        for (i in 0 until total) {
-            val c = basePx[i]
-            accR[i] = ((c shr 16) and 0xFF) * 2
-            accG[i] = ((c shr 8) and 0xFF) * 2
-            accB[i] = (c and 0xFF) * 2
-            wSum[i] = 2
-        }
-
-        val curPx = IntArray(total)
-        for (fIdx in 1 until frames.size) {
-            val bmp = frames[fIdx]
-            val scaled = if (bmp.width == w && bmp.height == h) bmp else Bitmap.createScaledBitmap(bmp, w, h, true)
-            val (dx, dy) = estimateFrameShift(base, scaled)
-            scaled.getPixels(curPx, 0, w, 0, 0, w, h)
-
-            for (y in 0 until h) {
-                val ty = y + dy
-                if (ty < 0 || ty >= h) continue
-                val bRow = y * w
-                val tRow = ty * w
-                for (x in 0 until w) {
-                    val tx = x + dx
-                    if (tx < 0 || tx >= w) continue
-                    val bc = basePx[bRow + x]
-                    val tc = curPx[tRow + tx]
-                    val br = (bc shr 16) and 0xFF
-                    val bg = (bc shr 8) and 0xFF
-                    val bb = bc and 0xFF
-                    val tr = (tc shr 16) and 0xFF
-                    val tg = (tc shr 8) and 0xFF
-                    val tb = tc and 0xFF
-
-                    val diff = abs(tr - br) + abs(tg - bg) + abs(tb - bb)
-                    if (diff < 54) {
-                        val idx = bRow + x
-                        accR[idx] += tr
-                        accG[idx] += tg
-                        accB[idx] += tb
-                        wSum[idx] += 1
-                    }
-                }
-            }
-            if (scaled != bmp) scaled.recycle()
-            bmp.recycle()
-        }
-        base.recycle()
-
-        val nightLut = IntArray(256) { i ->
-            val v = (i / 255.0).pow(0.84)
-            val lifted = v + 0.08 * v * (1.0 - v) * (1.0 - v)
-            (lifted * 255.0 + 0.5).toInt().coerceIn(0, 255)
-        }
-
-        val mergedPx = IntArray(total)
-        for (i in 0 until total) {
-            val denom = wSum[i]
-            val r = nightLut[(accR[i] / denom).coerceIn(0, 255)]
-            val g = nightLut[(accG[i] / denom).coerceIn(0, 255)]
-            val b = nightLut[(accB[i] / denom).coerceIn(0, 255)]
-            mergedPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-
-        val outPx = mergedPx.copyOf()
-        for (y in 1 until (h - 1)) {
-            val row = y * w
-            for (x in 1 until (w - 1)) {
-                val idx = row + x
-                val c = mergedPx[idx]
-                val n = mergedPx[idx - w]
-                val s = mergedPx[idx + w]
-                val l = mergedPx[idx - 1]
-                val rP = mergedPx[idx + 1]
-
-                fun sharpenChan(shift: Int): Int {
-                    val cv = (c shr shift) and 0xFF
-                    val avg = (((n shr shift) and 0xFF) + ((s shr shift) and 0xFF) +
-                               ((l shr shift) and 0xFF) + ((rP shr shift) and 0xFF)) shr 2
-                    val diff = cv - avg
-                    return if (abs(diff) > 3) {
-                        (cv + (diff * 0.45f).toInt()).coerceIn(0, 255)
-                    } else {
-                        cv
-                    }
-                }
-                val sr = sharpenChan(16)
-                val sg = sharpenChan(8)
-                val sb = sharpenChan(0)
-                outPx[idx] = (0xFF shl 24) or (sr shl 16) or (sg shl 8) or sb
-            }
-        }
-
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(outPx, 0, w, 0, 0, w, h)
-        return out
+        statusText.text = "Gece Modu • Sabit Tutun (0/$totalFrames)"
+        fireNextNightFrame()
     }
 
     /**
-     * Gerçek Portre Modu (Yüz Algılama + Optik Alan Derinliği Bokeh Simülasyonu):
-     * Ön ve arka kamerada yüzü/özneyi tam çözünürlükte keskin tutup arka planı
-     * kademeli optik bokeh bulanıklığıyla ayırır.
+     * Rust Kenar Duyarlı & Halo'suz Optik Portre Modu:
+     * - Yüz varsa yüzü algılar; yüz yoksa kullanıcının ekranda dokunduğu nesneye (ör. kilit/anahtarlık)
+     *   kenar-duyarlı optik bokeh uygular, ön planı arka plan bulanıklığından hariç tutarak haleyi yok eder.
      */
-    private fun captureComputationalPortraitPhoto() {
+    private fun captureRustPortraitPhoto() {
         if (isCapturingPhoto) return
         val cap = imageCapture ?: return
         isCapturingPhoto = true
         shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90L).start()
-        statusText.text = "Portre • Alan Derinliği İşleniyor..."
+        shutterRing.startProcessingSpin()
+        statusText.text = "Portre • Rust Optik Bokeh..."
 
         cap.takePicture(
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    val sharpBmp = decodeOrientedBitmap(image)
+                    val bmp = decodeOrientedBitmap(image)
                     processingExecutor.execute {
-                        val portraitBmp = applyPortraitDepthBokeh(sharpBmp)
-                        val baos = ByteArrayOutputStream()
-                        portraitBmp.compress(Bitmap.CompressFormat.JPEG, 96, baos)
-                        if (portraitBmp != sharpBmp) portraitBmp.recycle()
-                        sharpBmp.recycle()
-                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                        saveJpegBytesToGallery(baos.toByteArray(), "S25U_PORTRAIT_$ts.jpg", "Portre")
+                        try {
+                            val w = bmp.width
+                            val h = bmp.height
+
+                            // 1. Yüz algılama (varsa yüz+omuz, yoksa dokunulan odak noktası)
+                            val detW = (min(w, 640) / 2) * 2
+                            val detH = max(2, (detW * h) / w)
+                            val detBmp = Bitmap.createScaledBitmap(bmp, detW, detH, true)
+                                .copy(Bitmap.Config.RGB_565, false)
+                            val faces = arrayOfNulls<FaceDetector.Face>(3)
+                            val count = FaceDetector(detW, detH, 3).findFaces(detBmp, faces)
+                            detBmp.recycle()
+
+                            var focusCx = if (hasUserTapFocus) w * lastFocusNormX else w * 0.5f
+                            var focusCy = if (hasUserTapFocus) h * lastFocusNormY else h * 0.45f
+                            var focusRx = w * 0.28f
+                            var focusRy = h * 0.34f
+
+                            if (count > 0 && faces[0] != null) {
+                                val mid = PointF()
+                                faces[0]!!.getMidPoint(mid)
+                                val eyeDist = faces[0]!!.eyesDistance()
+                                val sx = w.toFloat() / detW.toFloat()
+                                val sy = h.toFloat() / detH.toFloat()
+                                focusCx = mid.x * sx
+                                focusCy = (mid.y + eyeDist * 0.60f) * sy
+                                focusRx = (eyeDist * 2.50f * sx).coerceIn(w * 0.20f, w * 0.46f)
+                                focusRy = (eyeDist * 3.55f * sy).coerceIn(h * 0.26f, h * 0.54f)
+                            }
+
+                            if (RustComputationalBridge.isNativeReady) {
+                                val directBuf = ByteBuffer.allocateDirect(w * h * 4)
+                                bmp.copyPixelsToBuffer(directBuf)
+                                directBuf.rewind()
+                                RustComputationalBridge.portraitBokehInPlace(
+                                    directBuf,
+                                    w,
+                                    h,
+                                    focusCx,
+                                    focusCy,
+                                    focusRx,
+                                    focusRy,
+                                    0.78f
+                                )
+                                directBuf.rewind()
+                                bmp.copyPixelsFromBuffer(directBuf)
+                            }
+
+                            val baos = ByteArrayOutputStream()
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 96, baos)
+                            bmp.recycle()
+                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                            saveJpegBytesToGallery(baos.toByteArray(), "S25U_PORTRAIT_$ts.jpg", "Portre")
+                        } catch (e: Exception) {
+                            bmp.recycle()
+                            Log.e(TAG, "Rust portre hatasi", e)
+                            runOnUiThread {
+                                isCapturingPhoto = false
+                                shutterRing.stopAndHide()
+                                shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                                statusText.text = "Portre hatası"
+                            }
+                        }
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
                     isCapturingPhoto = false
+                    shutterRing.stopAndHide()
                     shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
                     statusText.text = "Portre çekim hatası"
                 }
             }
         )
-    }
-
-    private fun applyPortraitDepthBokeh(src: Bitmap): Bitmap {
-        val w = src.width
-        val h = src.height
-
-        // 1. Yüz algılama için RGB_565 kopya (even width zorunlu)
-        val detW = (min(w, 640) / 2) * 2
-        val detH = max(2, (detW * h) / w)
-        val detBmp = Bitmap.createScaledBitmap(src, detW, detH, true)
-            .copy(Bitmap.Config.RGB_565, false)
-
-        val faces = arrayOfNulls<FaceDetector.Face>(3)
-        val count = FaceDetector(detW, detH, 3).findFaces(detBmp, faces)
-        detBmp.recycle()
-
-        var focusCx = w * 0.5f
-        var focusCy = h * 0.44f
-        var focusRx = w * 0.34f
-        var focusRy = h * 0.42f
-
-        if (count > 0 && faces[0] != null) {
-            val mid = PointF()
-            faces[0]!!.getMidPoint(mid)
-            val eyeDist = faces[0]!!.eyesDistance()
-            val scaleX = w.toFloat() / detW.toFloat()
-            val scaleY = h.toFloat() / detH.toFloat()
-            focusCx = mid.x * scaleX
-            focusCy = (mid.y + eyeDist * 0.65f) * scaleY
-            focusRx = (eyeDist * 2.55f * scaleX).coerceIn(w * 0.22f, w * 0.48f)
-            focusRy = (eyeDist * 3.60f * scaleY).coerceIn(h * 0.28f, h * 0.56f)
-        }
-
-        // 2. Arka plan için çok geçişli hızlı optik bokeh bulanıklığı
-        val smallW = max(16, w / 14)
-        val smallH = max(16, h / 14)
-        val down = Bitmap.createScaledBitmap(src, smallW, smallH, true)
-        val blurredBg = Bitmap.createScaledBitmap(down, w, h, true)
-        down.recycle()
-
-        // 3. Özne maskesi oluştur (merkez/yüz tamamen keskin, çevreye yumuşak geçiş)
-        val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val maskCanvas = Canvas(mask)
-        val radius = max(focusRx, focusRy)
-        val grad = RadialGradient(
-            focusCx,
-            focusCy,
-            radius,
-            intArrayOf(Color.WHITE, Color.WHITE, Color.TRANSPARENT),
-            floatArrayOf(0.0f, 0.58f, 1.0f),
-            Shader.TileMode.CLAMP
-        )
-        val gradMatrix = Matrix().apply {
-            setScale(focusRx / radius, focusRy / radius, focusCx, focusCy)
-        }
-        grad.setLocalMatrix(gradMatrix)
-        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = grad }
-        maskCanvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), maskPaint)
-
-        // Keskin özneyi maskeyle kes ve bulanık arka planın üzerine oturt
-        val sharpMasked = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val smCanvas = Canvas(sharpMasked)
-        smCanvas.drawBitmap(src, 0f, 0f, null)
-        val xferPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-        }
-        smCanvas.drawBitmap(mask, 0f, 0f, xferPaint)
-        mask.recycle()
-
-        val result = blurredBg.copy(Bitmap.Config.ARGB_8888, true)
-        blurredBg.recycle()
-        val resCanvas = Canvas(result)
-        resCanvas.drawBitmap(sharpMasked, 0f, 0f, null)
-        sharpMasked.recycle()
-
-        return result
     }
 
     @SuppressLint("MissingPermission")
@@ -1085,7 +1136,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         topMpBadge.background = M3eTheme.roundedRect(
             this,
             if (!isVideoMode && resolutionTier != ResolutionTier.MP_12) M3eTheme.RAW_ACCENT else Color.WHITE,
-            5
+            7
         )
 
         topNightIcon.visibility = if (!isVideoMode && photoSubMode == PhotoSubMode.NIGHT) View.VISIBLE else View.INVISIBLE
@@ -1132,7 +1183,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         }
 
         refreshDrawerChips()
-        rebuildModeCarousel()
+        syncModeCarouselInPlace()
         refreshLensChips()
         refreshShutterVisual()
     }
@@ -1166,7 +1217,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             val active = if (z < 0.85f) {
                 selectedZoom < 0.85f
             } else {
-                abs(z - selectedZoom) < 0.35f
+                abs(z - selectedZoom) < 0.45f
             }
             val baseLabel = when {
                 z < 0.85f -> if (active) ".6×" else ".6"
@@ -1221,92 +1272,103 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         }
     }
 
-    private fun rebuildModeCarousel() {
-        modeCarouselRow.removeAllViews()
-        photoModeChips.clear()
-        videoFpsChips.clear()
+    /**
+     * Takılma (jank) önleyici mod şeridi: Görünümleri her tıklamada silip yeniden oluşturmaz,
+     * yalnızca Fotoğraf ↔ Video değiştiğinde kurar; diğer durumlarda sadece renk/arka planı günceller.
+     */
+    private fun syncModeCarouselInPlace() {
+        if (carouselBuiltForVideo != isVideoMode) {
+            carouselBuiltForVideo = isVideoMode
+            modeCarouselRow.removeAllViews()
+            photoModeChips.clear()
+            videoFpsChips.clear()
 
-        if (!isVideoMode) {
-            fun addModePill(label: String, active: Boolean, onClick: () -> Unit): TextView {
-                val tv = TextView(this).apply {
-                    text = label
-                    textSize = 13f
-                    gravity = Gravity.CENTER
-                    typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(if (active) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_PRIMARY)
-                    setPadding(M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0, M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0)
-                    background = if (active) M3eTheme.roundedRect(this@HardwareAutoCameraActivity, M3eTheme.PRIMARY_CONTAINER, 17) else null
-                    setOnClickListener { onClick() }
-                }
-                modeCarouselRow.addView(
-                    tv,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        M3eTheme.dp(this, 34)
-                    ).apply {
-                        marginStart = M3eTheme.dp(this@HardwareAutoCameraActivity, 3)
-                        marginEnd = M3eTheme.dp(this@HardwareAutoCameraActivity, 3)
+            if (!isVideoMode) {
+                fun makeChip(label: String, onClick: () -> Unit): TextView {
+                    val tv = TextView(this).apply {
+                        text = label
+                        textSize = 13f
+                        gravity = Gravity.CENTER
+                        setPadding(M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0, M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0)
+                        setOnClickListener { onClick() }
                     }
-                )
-                return tv
-            }
+                    modeCarouselRow.addView(
+                        tv,
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, M3eTheme.dp(this, 34)).apply {
+                            marginStart = M3eTheme.dp(this@HardwareAutoCameraActivity, 3)
+                            marginEnd = M3eTheme.dp(this@HardwareAutoCameraActivity, 3)
+                        }
+                    )
+                    return tv
+                }
 
-            photoModeChips[PhotoSubMode.PORTRAIT] = addModePill(PhotoSubMode.PORTRAIT.label, photoSubMode == PhotoSubMode.PORTRAIT) {
-                if (photoSubMode != PhotoSubMode.PORTRAIT) {
-                    photoSubMode = PhotoSubMode.PORTRAIT
-                    bindCurrentMode()
+                photoModeChips[PhotoSubMode.PORTRAIT] = makeChip(PhotoSubMode.PORTRAIT.label) {
+                    if (photoSubMode != PhotoSubMode.PORTRAIT) {
+                        photoSubMode = PhotoSubMode.PORTRAIT
+                        bindCurrentMode()
+                    }
                 }
-            }
-            photoModeChips[PhotoSubMode.PHOTO] = addModePill(PhotoSubMode.PHOTO.label, photoSubMode == PhotoSubMode.PHOTO) {
-                if (photoSubMode != PhotoSubMode.PHOTO) {
-                    photoSubMode = PhotoSubMode.PHOTO
-                    bindCurrentMode()
+                photoModeChips[PhotoSubMode.PHOTO] = makeChip(PhotoSubMode.PHOTO.label) {
+                    if (photoSubMode != PhotoSubMode.PHOTO) {
+                        photoSubMode = PhotoSubMode.PHOTO
+                        bindCurrentMode()
+                    }
                 }
-            }
-            photoModeChips[PhotoSubMode.NIGHT] = addModePill(PhotoSubMode.NIGHT.label, photoSubMode == PhotoSubMode.NIGHT) {
-                if (photoSubMode != PhotoSubMode.NIGHT) {
-                    photoSubMode = PhotoSubMode.NIGHT
-                    bindCurrentMode()
+                photoModeChips[PhotoSubMode.NIGHT] = makeChip(PhotoSubMode.NIGHT.label) {
+                    if (photoSubMode != PhotoSubMode.NIGHT) {
+                        photoSubMode = PhotoSubMode.NIGHT
+                        bindCurrentMode()
+                    }
                 }
-            }
-            addModePill("RAW ISP", false) {
-                switchToRawIspMode()
-            }
-            photoModeChips[PhotoSubMode.HDR] = addModePill(PhotoSubMode.HDR.label, photoSubMode == PhotoSubMode.HDR) {
-                if (photoSubMode != PhotoSubMode.HDR) {
-                    photoSubMode = PhotoSubMode.HDR
-                    bindCurrentMode()
+                makeChip("RAW ISP") { switchToRawIspMode() }.apply {
+                    setTextColor(M3eTheme.TEXT_PRIMARY)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 }
-            }
-        } else {
-            listOf(24, 30, 60).forEach { fps ->
-                val active = (fps == selectedFps)
-                val tv = TextView(this).apply {
-                    text = "$fps FPS"
-                    textSize = 13f
-                    gravity = Gravity.CENTER
-                    typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(if (active) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_PRIMARY)
-                    setPadding(M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0, M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0)
-                    background = if (active) M3eTheme.roundedRect(this@HardwareAutoCameraActivity, M3eTheme.PRIMARY_CONTAINER, 17) else null
-                    setOnClickListener {
-                        if (selectedFps != fps) {
-                            selectedFps = fps
-                            bindCurrentMode()
+                photoModeChips[PhotoSubMode.HDR] = makeChip(PhotoSubMode.HDR.label) {
+                    if (photoSubMode != PhotoSubMode.HDR) {
+                        photoSubMode = PhotoSubMode.HDR
+                        bindCurrentMode()
+                    }
+                }
+            } else {
+                listOf(24, 30, 60).forEach { fps ->
+                    val tv = TextView(this).apply {
+                        text = "$fps FPS"
+                        textSize = 13f
+                        gravity = Gravity.CENTER
+                        setPadding(M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0, M3eTheme.dp(this@HardwareAutoCameraActivity, 16), 0)
+                        setOnClickListener {
+                            if (selectedFps != fps) {
+                                selectedFps = fps
+                                bindCurrentMode()
+                            }
                         }
                     }
+                    videoFpsChips[fps] = tv
+                    modeCarouselRow.addView(
+                        tv,
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, M3eTheme.dp(this, 34)).apply {
+                            marginStart = M3eTheme.dp(this@HardwareAutoCameraActivity, 4)
+                            marginEnd = M3eTheme.dp(this@HardwareAutoCameraActivity, 4)
+                        }
+                    )
                 }
-                videoFpsChips[fps] = tv
-                modeCarouselRow.addView(
-                    tv,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        M3eTheme.dp(this, 34)
-                    ).apply {
-                        marginStart = M3eTheme.dp(this@HardwareAutoCameraActivity, 4)
-                        marginEnd = M3eTheme.dp(this@HardwareAutoCameraActivity, 4)
-                    }
-                )
+            }
+        }
+
+        if (!isVideoMode) {
+            photoModeChips.forEach { (mode, tv) ->
+                val active = (mode == photoSubMode)
+                tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                tv.setTextColor(if (active) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_PRIMARY)
+                tv.background = if (active) M3eTheme.roundedRect(this, M3eTheme.PRIMARY_CONTAINER, 17) else null
+            }
+        } else {
+            videoFpsChips.forEach { (fps, tv) ->
+                val active = (fps == selectedFps)
+                tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                tv.setTextColor(if (active) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_PRIMARY)
+                tv.background = if (active) M3eTheme.roundedRect(this, M3eTheme.PRIMARY_CONTAINER, 17) else null
             }
         }
     }
@@ -1322,7 +1384,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             )
         }
 
-        // ==================== 1. ÜST ÇUBUK (12MP / 50MP / 200MP SEÇİCİ) ====================
+        // ==================== 1. ÜST ÇUBUK ====================
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1385,7 +1447,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             setOnClickListener {
                 Toast.makeText(
                     this@HardwareAutoCameraActivity,
-                    "Sol üstten 12MP/50MP/200MP seçin • İki parmakla yakınlaştırın • Ekrana dokunup odaklayın.",
+                    "Apex 120Hz • Gece: 5-Kare Rust Piramit+IMU • Portre: Halo'suz Optik Bokeh • Telefoto: Optik Netlik.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -1397,7 +1459,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
-        // ==================== 2. YUVARLATILMIŞ VİZÖR ALANI + PINCH-TO-ZOOM ====================
+        // ==================== 2. YUVARLATILMIŞ VİZÖR ALANI ====================
         viewfinderContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0A0B0E"))
             M3eTheme.clipRounded(this, 26)
@@ -1444,6 +1506,39 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
         }
         viewfinderContainer.addView(focusRing, FrameLayout.LayoutParams(M3eTheme.dp(this, 64), M3eTheme.dp(this, 64)))
 
+        // Canlı Gece Modu IMU Stabilite (El Titremesi / Nefes) Göstergesi
+        stabilityPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = M3eTheme.roundedRect(this@HardwareAutoCameraActivity, M3eTheme.SURFACE_PILL_GLASS, 14, M3eTheme.STROKE_SUBTLE, 1)
+            setPadding(M3eTheme.dp(this@HardwareAutoCameraActivity, 10), M3eTheme.dp(this@HardwareAutoCameraActivity, 4), M3eTheme.dp(this@HardwareAutoCameraActivity, 10), M3eTheme.dp(this@HardwareAutoCameraActivity, 4))
+            visibility = View.GONE
+        }
+        stabilityDot = View(this).apply {
+            background = M3eTheme.circle(this@HardwareAutoCameraActivity, M3eTheme.STABILITY_GOOD)
+        }
+        stabilityText = TextView(this).apply {
+            text = "Sabit • En İyi Netlik"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(M3eTheme.TEXT_PRIMARY)
+        }
+        stabilityPill.addView(
+            stabilityDot,
+            LinearLayout.LayoutParams(M3eTheme.dp(this, 8), M3eTheme.dp(this, 8)).apply {
+                marginEnd = M3eTheme.dp(this@HardwareAutoCameraActivity, 6)
+            }
+        )
+        stabilityPill.addView(stabilityText)
+        viewfinderContainer.addView(
+            stabilityPill,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = M3eTheme.dp(this@HardwareAutoCameraActivity, 12) }
+        )
+
         recTimerBadge = TextView(this).apply {
             text = "● 00:00"
             textSize = 12f
@@ -1462,7 +1557,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             ).apply { topMargin = M3eTheme.dp(this@HardwareAutoCameraActivity, 12) }
         )
 
-        // Katlanabilir & Tam Hizalı Pro Ayar Kartı
         proDrawerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = M3eTheme.roundedRect(this@HardwareAutoCameraActivity, M3eTheme.SURFACE_CARD, 20, M3eTheme.STROKE_SUBTLE, 1)
@@ -1581,7 +1675,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             }
         )
 
-        // Simetrik Lens Seçici Hap (.6 • 1× • 3 • 5)
         lensPillBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1592,7 +1685,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             val tv = TextView(this).apply {
                 textSize = 12f
                 gravity = Gravity.CENTER
-                setOnClickListener { applyZoomSmoothly(z, animate = true) }
+                setOnClickListener { applyOpticalZoomInstant(z, animateChip = true) }
             }
             lensButtons[z] = tv
             lensPillBar.addView(
@@ -1627,7 +1720,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             setPadding(0, M3eTheme.dp(this@HardwareAutoCameraActivity, 14), 0, M3eTheme.dp(this@HardwareAutoCameraActivity, 12))
         }
 
-        // Satır 1: Canlı Galeri Önizleme Butonu | Deklanşör | Kamera Çevir
         val shutterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1677,6 +1769,12 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                 shutterInner,
                 FrameLayout.LayoutParams(M3eTheme.dp(this@HardwareAutoCameraActivity, 60), M3eTheme.dp(this@HardwareAutoCameraActivity, 60), Gravity.CENTER)
             )
+            // 120Hz GPU Dairesel İlerleme / Gece İşleme Halkası
+            shutterRing = M3eShutterRingView(this@HardwareAutoCameraActivity)
+            addView(
+                shutterRing,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            )
             setOnClickListener { onShutterPressed() }
         }
         shutterRow.addView(shutterOuter, LinearLayout.LayoutParams(M3eTheme.dp(this, 76), M3eTheme.dp(this, 76)))
@@ -1698,6 +1796,7 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
                     CameraSelector.LENS_FACING_BACK
                 }
                 selectedZoom = 1.0f
+                hasUserTapFocus = false
                 bindCurrentMode()
             }
         }
@@ -1708,7 +1807,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, M3eTheme.dp(this, 80))
         )
 
-        // Satır 2: Mod Şeridi
         val modeScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             isFillViewport = true
@@ -1729,7 +1827,6 @@ class HardwareAutoCameraActivity : AppCompatActivity() {
             }
         )
 
-        // Satır 3: Yardımcı Çubuk
         val utilityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL

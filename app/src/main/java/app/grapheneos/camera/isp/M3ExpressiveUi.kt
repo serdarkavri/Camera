@@ -1,5 +1,6 @@
 package app.grapheneos.camera.isp
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.ContentUris
 import android.content.Context
@@ -13,6 +14,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.Drawable
@@ -26,6 +28,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.animation.LinearInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
@@ -33,16 +36,128 @@ import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
 
-/**
- * Tek birleşik Material 3 Expressive arayüz yönlendirme durumu.
- * Hem ana başlatıcı hem de üçüncü parti kamera istekleri (CaptureActivity) M3E arayüzünü kullanır.
- */
 object M3eLaunchGuard {
     @Volatile
     var lastCapturedUri: Uri? = null
 
     @Volatile
     var lastCapturedIsVideo: Boolean = false
+}
+
+/**
+ * 120Hz GPU hızlandırmalı dairesel deklanşör ilerleme / gece işleme halkası.
+ * Ana iş parçacığını yormadan gece çekimi ve Rust işleme sırasında akıcı halka animasyonu çizer.
+ */
+class M3eShutterRingView(context: Context) : View(context) {
+    private val strokePx = M3eTheme.dpF(context, 4.2f)
+    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokePx
+        strokeCap = Paint.Cap.ROUND
+        color = M3eTheme.SWITCH_ACTIVE
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokePx * 1.9f
+        strokeCap = Paint.Cap.ROUND
+        color = Color.parseColor("#445BB5F8")
+    }
+    private val rect = RectF()
+    private var progressFraction = 0f
+    private var isSpinning = false
+    private var spinAngle = -90f
+    private var spinAnimator: ValueAnimator? = null
+    private var progressAnimator: ValueAnimator? = null
+
+    init {
+        visibility = GONE
+        setLayerType(LAYER_TYPE_HARDWARE, null)
+    }
+
+    fun startCaptureProgress() {
+        visibility = VISIBLE
+        isSpinning = false
+        spinAnimator?.cancel()
+        progressAnimator?.cancel()
+        progressFraction = 0.08f
+        invalidate()
+    }
+
+    fun updateCaptureProgress(fraction: Float) {
+        val target = fraction.coerceIn(0.05f, 1.0f)
+        progressAnimator?.cancel()
+        progressAnimator = ValueAnimator.ofFloat(progressFraction, target).apply {
+            duration = 160L
+            addUpdateListener {
+                progressFraction = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    fun startProcessingSpin() {
+        visibility = VISIBLE
+        isSpinning = true
+        progressAnimator?.cancel()
+        spinAnimator?.cancel()
+        spinAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
+            duration = 780L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                spinAngle = -90f + (it.animatedValue as Float)
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    fun stopAndHide() {
+        isSpinning = false
+        spinAnimator?.cancel()
+        progressAnimator?.cancel()
+        progressFraction = 0f
+        visibility = GONE
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val pad = strokePx * 1.15f
+        rect.set(pad, pad, w - pad, h - pad)
+        if (w > 0 && h > 0) {
+            arcPaint.shader = SweepGradient(
+                w / 2f,
+                h / 2f,
+                intArrayOf(
+                    Color.parseColor("#5BB5F8"),
+                    Color.parseColor("#B8D4FF"),
+                    Color.parseColor("#FFD996"),
+                    Color.parseColor("#5BB5F8")
+                ),
+                null
+            )
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (isSpinning) {
+            canvas.drawArc(rect, spinAngle, 135f, false, glowPaint)
+            canvas.drawArc(rect, spinAngle, 135f, false, arcPaint)
+        } else if (progressFraction > 0.01f) {
+            val sweep = 360f * progressFraction
+            canvas.drawArc(rect, -90f, sweep, false, glowPaint)
+            canvas.drawArc(rect, -90f, sweep, false, arcPaint)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        spinAnimator?.cancel()
+        progressAnimator?.cancel()
+        super.onDetachedFromWindow()
+    }
 }
 
 object M3eTheme {
@@ -61,6 +176,10 @@ object M3eTheme {
     val RAW_ACCENT = Color.parseColor("#FFD996")
     val ON_RAW_ACCENT = Color.parseColor("#2E1900")
 
+    val STABILITY_GOOD = Color.parseColor("#4CD964")
+    val STABILITY_WARN = Color.parseColor("#FFD60A")
+    val STABILITY_BAD = Color.parseColor("#FF453A")
+
     val VIDEO_RED = Color.parseColor("#FF453A")
     val TEXT_PRIMARY = Color.parseColor("#F1F3F4")
     val TEXT_SECONDARY = Color.parseColor("#B8BDC4")
@@ -69,6 +188,29 @@ object M3eTheme {
     val STROKE_SUBTLE = Color.parseColor("#28FFFFFF")
 
     private val thumbExecutor = Executors.newSingleThreadExecutor()
+
+    /**
+     * Samsung Galaxy S25 Ultra 120Hz ekran tazeleme hızını kamera penceresinde aktif eder.
+     */
+    fun enableHighRefreshRate(activity: Activity) {
+        try {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity.display
+            } else {
+                @Suppress("DEPRECATION")
+                activity.windowManager.defaultDisplay
+            } ?: return
+            val current = disp.mode
+            val best = disp.supportedModes
+                .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+            if (best != null && best.refreshRate > current.refreshRate) {
+                val lp = activity.window.attributes
+                lp.preferredDisplayModeId = best.modeId
+                activity.window.attributes = lp
+            }
+        } catch (_: Exception) {}
+    }
 
     fun dp(context: Context, value: Int): Int =
         TypedValue.applyDimension(
@@ -223,9 +365,6 @@ object M3eTheme {
         return SliderRowRefs(row, seekBar, valueView)
     }
 
-    /**
-     * Galeri butonunda en son çekilen fotoğraf veya videonun canlı küçük resmini (thumbnail) yükler.
-     */
     fun loadLatestMediaThumbnail(
         activity: Activity,
         thumbView: ImageView,

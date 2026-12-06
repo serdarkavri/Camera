@@ -1,0 +1,45 @@
+package app.grapheneos.camera.isp
+
+import android.util.Log
+import java.nio.ByteBuffer
+
+object RustComputationalBridge {
+    private const val TAG = "RustCompBridge"
+
+    @Volatile
+    var isNativeReady: Boolean = false
+        private set
+
+    init {
+        try {
+            System.loadLibrary("isp_core")
+            isNativeReady = true
+        } catch (t: Throwable) {
+            Log.e(TAG, "libisp_core.so yuklenemedi", t)
+            isNativeReady = false
+        }
+    }
+
+    external fun nightCreateSession(width: Int, height: Int): Long
+    external fun nightAddFrame(handle: Long, rgbaBuffer: ByteBuffer, gyroStability: Float): Boolean
+    external fun nightFinalizeAndFree(handle: Long, outRgbaBuffer: ByteBuffer): Boolean
+    external fun nightAbortSession(handle: Long)
+
+    external fun portraitBokehInPlace(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        focusCx: Float,
+        focusCy: Float,
+        focusRx: Float,
+        focusRy: Float,
+        blurStrength: Float
+    ): Boolean
+
+    external fun enhanceTelephotoInPlace(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        strength: Float
+    ): Boolean
+}

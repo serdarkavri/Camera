@@ -1,3 +1,6 @@
+pub mod perf;
+pub mod night;
+pub mod portrait;
 pub mod types;
 pub mod blc_bpc;
 pub mod demosaic;

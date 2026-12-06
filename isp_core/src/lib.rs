@@ -197,3 +197,5 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_NativeIspBridge_nativeProc
         }
     }
 }
+
+mod jni_faz7;
