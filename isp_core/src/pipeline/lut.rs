@@ -19,18 +19,27 @@ impl Lut3D {
 
                     let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
-                    // Ten tonu yakınlığı (kırmızı > yeşil > mavi)
+                    // Ten bölgesi tespiti
                     let skin_ness = ((r - g).max(0.0) * 2.5 * (g - b).max(0.0) * 3.0).clamp(0.0, 1.0);
+                    // Aşırı kızarıklık / magenta tespiti (el eklemleri ve yanaklar)
+                    let redness = ((r - g) - (g - b) * 0.7).max(0.0).clamp(0.0, 1.0);
 
-                    // Ten bölgelerinde aşırı doygunluğu engelle, hafif sıcak ve canlı kan dolaşımı tonu ver
-                    let sat_boost = 1.03 - skin_ness * 0.04;
+                    // Ten bölgesinde kızarıklığı dizginle, doğal nötr-sıcak cilt tonu koru
+                    let sat_boost = 1.02 - skin_ness * 0.06 - redness * 0.08;
                     let mut r_out = luma + (r - luma) * sat_boost;
                     let mut g_out = luma + (g - luma) * sat_boost;
-                    let mut b_out = luma + (b - luma) * (sat_boost * 0.99);
+                    let mut b_out = luma + (b - luma) * sat_boost;
 
-                    // İç mekan florasan/LED ışığındaki yeşilimsi ten sapmasını dengele
-                    r_out += skin_ness * 0.012;
-                    g_out -= skin_ness * 0.006;
+                    // Kızarıklık (red/magenta) dengelemesi
+                    r_out -= skin_ness * redness * 0.018;
+                    g_out += skin_ness * redness * 0.008;
+
+                    // Karanlık gölgelerdeki çamurlu yeşil-gri sapmayı temizle
+                    if luma < 0.22 {
+                        let shadow_w = (0.22 - luma) / 0.22;
+                        g_out -= shadow_w * 0.006;
+                        r_out += shadow_w * 0.003;
+                    }
 
                     table.push(RgbPixel {
                         r: r_out.clamp(0.0, 1.0),
