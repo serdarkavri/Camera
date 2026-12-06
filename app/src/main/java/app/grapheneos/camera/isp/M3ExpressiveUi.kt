@@ -1,8 +1,10 @@
 package app.grapheneos.camera.isp
 
 import android.app.Activity
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -16,35 +18,38 @@ import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
 
 /**
- * Klasik GrapheneOS arayüzüne bilinçli dönüş bayrağı.
- * Varsayılan olarak uygulama doğrudan Material 3 Expressive arayüzüyle açılır.
+ * Tek birleşik Material 3 Expressive arayüz yönlendirme durumu.
+ * Hem ana başlatıcı hem de üçüncü parti kamera istekleri (CaptureActivity) M3E arayüzünü kullanır.
  */
 object M3eLaunchGuard {
     @Volatile
-    var preferLegacyUi: Boolean = false
+    var lastCapturedUri: Uri? = null
+
+    @Volatile
+    var lastCapturedIsVideo: Boolean = false
 }
 
-/**
- * Material 3 Expressive (Pixel Camera M3E) ortak renk paleti, ölçüler,
- * hizalı kaydırıcı satırları ve vektör ikon çizimleri.
- */
 object M3eTheme {
     val BG_PURE_BLACK = Color.parseColor("#000000")
     val SURFACE_DARK = Color.parseColor("#24262B")
-    val SURFACE_CARD = Color.parseColor("#DE16181D")
-    val SURFACE_PILL_GLASS = Color.parseColor("#BA121418")
+    val SURFACE_CARD = Color.parseColor("#E315171C")
+    val SURFACE_PILL_GLASS = Color.parseColor("#C2121418")
     val SHUTTER_BEZEL = Color.parseColor("#2C2E34")
 
     val PRIMARY_CONTAINER = Color.parseColor("#B8D4FF")
@@ -61,7 +66,9 @@ object M3eTheme {
     val TEXT_SECONDARY = Color.parseColor("#B8BDC4")
     val TEXT_MUTED = Color.parseColor("#8E949D")
     val TRACK_INACTIVE = Color.parseColor("#3E424B")
-    val STROKE_SUBTLE = Color.parseColor("#24FFFFFF")
+    val STROKE_SUBTLE = Color.parseColor("#28FFFFFF")
+
+    private val thumbExecutor = Executors.newSingleThreadExecutor()
 
     fun dp(context: Context, value: Int): Int =
         TypedValue.applyDimension(
@@ -160,10 +167,6 @@ object M3eTheme {
         val valueText: TextView
     )
 
-    /**
-     * Kesin 3 sütunlu hizalı kaydırıcı satırı:
-     * [Sabit 64dp Etiket] | [Esnek 1f M3E Kaydırıcı] | [Sabit 58dp Sağa Hizalı Değer]
-     */
     fun createAlignedSliderRow(
         context: Context,
         label: String,
@@ -220,7 +223,105 @@ object M3eTheme {
         return SliderRowRefs(row, seekBar, valueView)
     }
 
-    fun openSystemGallery(activity: Activity) {
+    /**
+     * Galeri butonunda en son çekilen fotoğraf veya videonun canlı küçük resmini (thumbnail) yükler.
+     */
+    fun loadLatestMediaThumbnail(
+        activity: Activity,
+        thumbView: ImageView,
+        playBadgeView: ImageView
+    ) {
+        val appCtx = activity.applicationContext
+        val sizePx = dp(activity, 128)
+        thumbExecutor.execute {
+            var targetUri: Uri? = M3eLaunchGuard.lastCapturedUri
+            var isVideo: Boolean = M3eLaunchGuard.lastCapturedIsVideo
+
+            if (targetUri == null) {
+                var latestImageId = -1L
+                var latestImageDate = -1L
+                try {
+                    appCtx.contentResolver.query(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_ADDED),
+                        null,
+                        null,
+                        "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            latestImageId = c.getLong(0)
+                            latestImageDate = c.getLong(1)
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                var latestVideoId = -1L
+                var latestVideoDate = -1L
+                try {
+                    appCtx.contentResolver.query(
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DATE_ADDED),
+                        null,
+                        null,
+                        "${MediaStore.Video.Media.DATE_ADDED} DESC"
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            latestVideoId = c.getLong(0)
+                            latestVideoDate = c.getLong(1)
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                if (latestVideoId != -1L && latestVideoDate > latestImageDate) {
+                    targetUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, latestVideoId)
+                    isVideo = true
+                } else if (latestImageId != -1L) {
+                    targetUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, latestImageId)
+                    isVideo = false
+                }
+            }
+
+            var bmp: Bitmap? = null
+            if (targetUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    bmp = appCtx.contentResolver.loadThumbnail(targetUri, Size(sizePx, sizePx), null)
+                } catch (_: Exception) {}
+            }
+
+            val finalUri = targetUri
+            val finalIsVideo = isVideo
+            val finalBmp = bmp
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                M3eLaunchGuard.lastCapturedUri = finalUri
+                M3eLaunchGuard.lastCapturedIsVideo = finalIsVideo
+                if (finalBmp != null) {
+                    thumbView.scaleType = ImageView.ScaleType.CENTER_CROP
+                    thumbView.setPadding(0, 0, 0, 0)
+                    thumbView.setImageBitmap(finalBmp)
+                    playBadgeView.visibility = if (finalIsVideo) View.VISIBLE else View.GONE
+                } else {
+                    thumbView.scaleType = ImageView.ScaleType.CENTER
+                    thumbView.setImageDrawable(M3eIcons.gallery(activity, Color.WHITE, 22))
+                    playBadgeView.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    fun openLatestOrGallery(activity: Activity) {
+        val uri = M3eLaunchGuard.lastCapturedUri
+        if (uri != null) {
+            try {
+                val mime = if (M3eLaunchGuard.lastCapturedIsVideo) "video/*" else "image/*"
+                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activity.startActivity(viewIntent)
+                return
+            } catch (_: Exception) {}
+        }
         try {
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
@@ -242,9 +343,6 @@ object M3eTheme {
     }
 }
 
-/**
- * Sıfır XML bağımlılığı ile Material 3 Expressive keskin vektör ikonlar.
- */
 object M3eIcons {
 
     private abstract class VectorIcon(
@@ -278,12 +376,9 @@ object M3eIcons {
             override fun draw(canvas: Canvas) {
                 val w = bounds.width().toFloat()
                 val h = bounds.height().toFloat()
-                val sw = w * 0.085f
-                val p = strokePaint(sw)
-                // Ön çerçeve
+                val p = strokePaint(w * 0.085f)
                 val r = RectF(w * 0.24f, h * 0.14f, w * 0.88f, h * 0.74f)
                 canvas.drawRoundRect(r, w * 0.12f, w * 0.12f, p)
-                // Arka katman köşesi
                 val back = Path().apply {
                     moveTo(w * 0.12f, h * 0.34f)
                     lineTo(w * 0.12f, h * 0.80f)
@@ -291,7 +386,6 @@ object M3eIcons {
                     lineTo(w * 0.72f, h * 0.88f)
                 }
                 canvas.drawPath(back, p)
-                // Dağ silüeti
                 val mt = Path().apply {
                     moveTo(w * 0.32f, h * 0.62f)
                     lineTo(w * 0.48f, h * 0.44f)
@@ -304,27 +398,44 @@ object M3eIcons {
         }
     }
 
+    fun playTriangle(ctx: Context, color: Int = Color.WHITE, sizeDp: Int = 18): Drawable {
+        val sz = M3eTheme.dp(ctx, sizeDp)
+        return object : VectorIcon(sz, color) {
+            override fun draw(canvas: Canvas) {
+                val w = bounds.width().toFloat()
+                val h = bounds.height().toFloat()
+                val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    this.color = Color.parseColor("#99000000")
+                    style = Paint.Style.FILL
+                }
+                canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.46f, bg)
+                val tri = Path().apply {
+                    moveTo(w * 0.38f, h * 0.28f)
+                    lineTo(w * 0.72f, h * 0.50f)
+                    lineTo(w * 0.38f, h * 0.72f)
+                    close()
+                }
+                canvas.drawPath(tri, fillPaint())
+            }
+        }
+    }
+
     fun flipCamera(ctx: Context, color: Int = Color.WHITE, sizeDp: Int = 22): Drawable {
         val sz = M3eTheme.dp(ctx, sizeDp)
         return object : VectorIcon(sz, color) {
             override fun draw(canvas: Canvas) {
                 val w = bounds.width().toFloat()
                 val h = bounds.height().toFloat()
-                val sw = w * 0.09f
-                val p = strokePaint(sw)
+                val p = strokePaint(w * 0.09f)
                 val oval = RectF(w * 0.18f, h * 0.18f, w * 0.82f, h * 0.82f)
-                // Üst yay
                 canvas.drawArc(oval, -155f, 130f, false, p)
-                // Alt yay
                 canvas.drawArc(oval, 25f, 130f, false, p)
-                // Sağ üst ok başı
                 val a1 = Path().apply {
                     moveTo(w * 0.69f, h * 0.17f)
                     lineTo(w * 0.81f, h * 0.32f)
                     lineTo(w * 0.65f, h * 0.36f)
                 }
                 canvas.drawPath(a1, p)
-                // Sol alt ok başı
                 val a2 = Path().apply {
                     moveTo(w * 0.31f, h * 0.83f)
                     lineTo(w * 0.19f, h * 0.68f)
@@ -352,7 +463,6 @@ object M3eIcons {
                     close()
                 }
                 canvas.drawPath(bump, fp)
-                // Lens boşluğu
                 val hole = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     this.color = if (color == Color.WHITE) Color.parseColor("#24262B") else Color.parseColor("#5BB5F8")
                     style = Paint.Style.STROKE
@@ -390,10 +500,8 @@ object M3eIcons {
             override fun draw(canvas: Canvas) {
                 val w = bounds.width().toFloat()
                 val h = bounds.height().toFloat()
-                val sw = w * 0.095f
-                val sp = strokePaint(sw)
+                val sp = strokePaint(w * 0.095f)
                 val fp = fillPaint()
-                // 3 hizalı ayar çizgisi + sürgü noktaları
                 val ys = floatArrayOf(h * 0.25f, h * 0.50f, h * 0.75f)
                 val xs = floatArrayOf(w * 0.66f, w * 0.34f, w * 0.58f)
                 for (i in 0..2) {
@@ -428,8 +536,7 @@ object M3eIcons {
             override fun draw(canvas: Canvas) {
                 val w = bounds.width().toFloat()
                 val h = bounds.height().toFloat()
-                val sw = w * 0.09f
-                val p = strokePaint(sw)
+                val p = strokePaint(w * 0.09f)
                 canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.36f, p)
                 canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.13f, fillPaint())
             }
@@ -438,14 +545,13 @@ object M3eIcons {
 
     fun infoBadge(ctx: Context, color: Int = Color.WHITE, sizeDp: Int = 20): Drawable {
         val sz = M3eTheme.dp(ctx, sizeDp)
-        return object : VectorIcon(sz, color) {
+        val iconColor = color
+        return object : VectorIcon(sz, iconColor) {
             override fun draw(canvas: Canvas) {
                 val w = bounds.width().toFloat()
                 val h = bounds.height().toFloat()
-                val sw = w * 0.09f
-                val p = strokePaint(sw)
+                val p = strokePaint(w * 0.09f)
                 canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.40f, p)
-                val iconColor = color
                 val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     this.color = iconColor
                     textSize = h * 0.54f

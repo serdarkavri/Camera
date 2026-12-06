@@ -35,13 +35,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-/**
- * Material 3 Expressive (Pixel Camera M3E) Rust ISP (Natural RAW) Arayüzü.
- * HardwareAutoCameraActivity ile piksel seviyesinde aynı hizalama, oran ve alt şerit ritmine sahiptir.
- * - Hizalı 3 sütunlu EV (-2.0 .. +2.0 EV) ve DENOISE (0.00 .. 1.00) kaydırıcı kartı (açılıp kapanabilir)
- * - Simetrik alt vizör hapı: DNG • 1× RAW • 3D LUT
- * - Alt şeritten tek dokunuşla Portre / Fotoğraf / Gece / HDR / Video modlarına kesintisiz geçiş
- */
 class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     companion object {
@@ -64,6 +57,9 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var pillLensChip: TextView
     private lateinit var pillLutChip: TextView
 
+    private lateinit var galleryThumbView: ImageView
+    private lateinit var galleryVideoBadge: ImageView
+
     private lateinit var shutterOuter: FrameLayout
     private lateinit var shutterInner: FrameLayout
     private lateinit var shutterIcon: ImageView
@@ -79,7 +75,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var isProDrawerOpen = true
 
     private var currentEv: Float = 0.0f
-    private var currentDenoise: Float = 0.40f
+    private var currentDenoise: Float = 0.45f
     private var saveDngEnabled: Boolean = true
     private var lut3dEnabled: Boolean = true
 
@@ -100,6 +96,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
         if (isSurfaceReady && hasCameraPermission()) {
             startRawPreview(surfaceView.holder.surface)
         }
@@ -148,7 +145,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun startRawPreview(surface: Surface) {
-        statusText.text = "Rust ISP başlatılıyor..."
+        statusText.text = "Rust ISP v2.0 başlatılıyor..."
         uiScope.launch {
             val result = hybridManager.switchToNaturalRawMode(surface)
             result.onSuccess { profile ->
@@ -199,6 +196,9 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             captureProgress.visibility = View.GONE
 
             result.onSuccess { saved ->
+                M3eLaunchGuard.lastCapturedUri = saved.jpegUri
+                M3eLaunchGuard.lastCapturedIsVideo = false
+                M3eTheme.loadLatestMediaThumbnail(this@NaturalRawCameraActivity, galleryThumbView, galleryVideoBadge)
                 val fmt = if (saved.dngUri != null) "JPEG + DNG" else "JPEG"
                 val msStr = String.format(Locale.US, "%.0f", saved.ispProcessingTimeMs)
                 statusText.text = "Kaydedildi • $fmt • ${msStr} ms"
@@ -250,7 +250,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             tuneToggleIcon.setImageDrawable(M3eIcons.tuneSettings(this, M3eTheme.TEXT_PRIMARY, 20))
         }
 
-        // Vizör içi DNG • 1× • LUT simetrik hapı
         pillDngChip.text = "DNG"
         pillDngChip.setTextColor(if (saveDngEnabled) M3eTheme.ON_RAW_ACCENT else M3eTheme.TEXT_SECONDARY)
         pillDngChip.background = if (saveDngEnabled) M3eTheme.roundedRect(this, M3eTheme.RAW_ACCENT, 18) else null
@@ -276,7 +275,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
         }
 
-        // ==================== 1. ÜST ÇUBUK (HİZALI 48dp) ====================
+        // ==================== 1. ÜST ÇUBUK ====================
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -285,12 +284,12 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         val rawBadge = TextView(this).apply {
             text = "RAW"
-            textSize = 10f
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(M3eTheme.ON_RAW_ACCENT)
             gravity = Gravity.CENTER
-            setPadding(M3eTheme.dp(this@NaturalRawCameraActivity, 7), M3eTheme.dp(this@NaturalRawCameraActivity, 3), M3eTheme.dp(this@NaturalRawCameraActivity, 7), M3eTheme.dp(this@NaturalRawCameraActivity, 3))
-            background = M3eTheme.roundedRect(this@NaturalRawCameraActivity, M3eTheme.RAW_ACCENT, 5)
+            setPadding(M3eTheme.dp(this@NaturalRawCameraActivity, 8), M3eTheme.dp(this@NaturalRawCameraActivity, 4), M3eTheme.dp(this@NaturalRawCameraActivity, 8), M3eTheme.dp(this@NaturalRawCameraActivity, 4))
+            background = M3eTheme.roundedRect(this@NaturalRawCameraActivity, M3eTheme.RAW_ACCENT, 7)
         }
         topBar.addView(rawBadge)
 
@@ -309,7 +308,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             setOnClickListener {
                 Toast.makeText(
                     this@NaturalRawCameraActivity,
-                    "Rust ISP 3-Kare RAW Burst • Sol alt tuşla EV/Denoise kartını gizleyip açabilirsiniz.",
+                    "Rust ISP v2.0 • Gr/Gb Eşitlemeli MHC Demosaic + Çift Ölçekli Chroma Denoise + İnsan Gözü Renk Bilimi.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -340,7 +339,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             FrameLayout.LayoutParams(screenW, previewH, Gravity.CENTER)
         )
 
-        // Tam Hizalı 3 Sütunlu EV & DENOISE Kontrol Kartı (Hap çubuğunun tam üstünde)
         proDrawerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = M3eTheme.roundedRect(this@NaturalRawCameraActivity, M3eTheme.SURFACE_CARD, 20, M3eTheme.STROKE_SUBTLE, 1)
@@ -371,9 +369,9 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val dnRefs = M3eTheme.createAlignedSliderRow(
             context = this,
             label = "DENOISE",
-            initialValue = "0.40",
+            initialValue = "0.45",
             max = 100,
-            progress = 40,
+            progress = 45,
             activeColor = M3eTheme.PRIMARY_CONTAINER
         ) { progress, _ ->
             currentDenoise = progress / 100f
@@ -401,7 +399,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         )
 
-        // Simetrik Vizör İçi Hap (DNG • 1× • LUT) — HardwareAuto lens çubuğuyla birebir 44dp yükseklik
         val rawPillBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -474,14 +471,13 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         )
 
-        // ==================== 3. ALT KONTROL PANELİ (PIXEL M3E 3 SATIR) ====================
+        // ==================== 3. ALT KONTROL PANELİ ====================
         bottomDeck = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(M3eTheme.BG_PURE_BLACK)
             setPadding(0, M3eTheme.dp(this@NaturalRawCameraActivity, 14), 0, M3eTheme.dp(this@NaturalRawCameraActivity, 12))
         }
 
-        // Satır 1: Galeri Squircle | RAW Deklanşör | Kamera Çevir (PRO AUTO Ön/Arka)
         val shutterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -489,14 +485,28 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         val galleryBtn = FrameLayout(this).apply {
-            background = M3eTheme.roundedRect(this@NaturalRawCameraActivity, M3eTheme.SURFACE_DARK, 16)
+            background = M3eTheme.roundedRect(this@NaturalRawCameraActivity, M3eTheme.SURFACE_DARK, 16, M3eTheme.STROKE_SUBTLE, 1)
+            M3eTheme.clipRounded(this, 16)
+
+            galleryThumbView = ImageView(this@NaturalRawCameraActivity).apply {
+                scaleType = ImageView.ScaleType.CENTER
+                setImageDrawable(M3eIcons.gallery(this@NaturalRawCameraActivity, Color.WHITE, 22))
+            }
             addView(
-                ImageView(this@NaturalRawCameraActivity).apply {
-                    setImageDrawable(M3eIcons.gallery(this@NaturalRawCameraActivity, Color.WHITE, 22))
-                },
-                FrameLayout.LayoutParams(M3eTheme.dp(this@NaturalRawCameraActivity, 22), M3eTheme.dp(this@NaturalRawCameraActivity, 22), Gravity.CENTER)
+                galleryThumbView,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
             )
-            setOnClickListener { M3eTheme.openSystemGallery(this@NaturalRawCameraActivity) }
+
+            galleryVideoBadge = ImageView(this@NaturalRawCameraActivity).apply {
+                setImageDrawable(M3eIcons.playTriangle(this@NaturalRawCameraActivity, Color.WHITE, 20))
+                visibility = View.GONE
+            }
+            addView(
+                galleryVideoBadge,
+                FrameLayout.LayoutParams(M3eTheme.dp(this@NaturalRawCameraActivity, 20), M3eTheme.dp(this@NaturalRawCameraActivity, 20), Gravity.CENTER)
+            )
+
+            setOnClickListener { M3eTheme.openLatestOrGallery(this@NaturalRawCameraActivity) }
         }
         shutterRow.addView(galleryBtn, LinearLayout.LayoutParams(M3eTheme.dp(this, 50), M3eTheme.dp(this, 50)))
 
@@ -548,7 +558,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, M3eTheme.dp(this, 80))
         )
 
-        // Satır 2: Aynı Mod Şeridi (RAW ISP aktif vurgulu)
         val modeScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             isFillViewport = true
@@ -594,7 +603,6 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         )
 
-        // Satır 3: Alt Yardımcı Çubuk (EV/Denoise Kartı | Fotoğraf/Video Geçişi | DNG Hızlı Anahtar)
         val utilityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -699,6 +707,7 @@ class NaturalRawCameraActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         refreshVisualState()
+        M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
         return rootLayout
     }
 }

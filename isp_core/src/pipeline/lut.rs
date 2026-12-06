@@ -6,6 +6,8 @@ pub struct Lut3D {
 }
 
 impl Lut3D {
+    /// İnsan gözünün algıladığı doğal ten, gökyüzü, yeşillik ve nötr gri tonlarına
+    /// sadık 33³ tetrahedral 3D LUT tablosu.
     pub fn cinematic_natural(size: usize) -> Self {
         let mut table = Vec::with_capacity(size * size * size);
         let max_idx = (size - 1) as f32;
@@ -19,26 +21,24 @@ impl Lut3D {
 
                     let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
-                    // Ten bölgesi tespiti
-                    let skin_ness = ((r - g).max(0.0) * 2.5 * (g - b).max(0.0) * 3.0).clamp(0.0, 1.0);
-                    // Aşırı kızarıklık / magenta tespiti (el eklemleri ve yanaklar)
-                    let redness = ((r - g) - (g - b) * 0.7).max(0.0).clamp(0.0, 1.0);
+                    // Doğal cilt bölgesi tespiti
+                    let skin_ness = ((r - g).max(0.0) * 2.4 * (g - b).max(0.0) * 2.8).clamp(0.0, 1.0);
+                    let redness = ((r - g) - (g - b) * 0.72).max(0.0).clamp(0.0, 1.0);
 
-                    // Ten bölgesinde kızarıklığı dizginle, doğal nötr-sıcak cilt tonu koru
-                    let sat_boost = 1.02 - skin_ness * 0.06 - redness * 0.08;
-                    let mut r_out = luma + (r - luma) * sat_boost;
-                    let mut g_out = luma + (g - luma) * sat_boost;
-                    let b_out = luma + (b - luma) * sat_boost;
+                    // Cilt tonlarında kızarıklığı dengelerken genel renkleri doğal canlılıkta tut
+                    let sat = 1.04 - skin_ness * 0.06 - redness * 0.07;
+                    let mut r_out = luma + (r - luma) * sat;
+                    let mut g_out = luma + (g - luma) * sat;
+                    let b_out = luma + (b - luma) * sat;
 
-                    // Kızarıklık (red/magenta) dengelemesi
-                    r_out -= skin_ness * redness * 0.018;
-                    g_out += skin_ness * redness * 0.008;
+                    r_out -= skin_ness * redness * 0.015;
+                    g_out += skin_ness * redness * 0.006;
 
-                    // Karanlık gölgelerdeki çamurlu yeşil-gri sapmayı temizle
-                    if luma < 0.22 {
-                        let shadow_w = (0.22 - luma) / 0.22;
-                        g_out -= shadow_w * 0.006;
-                        r_out += shadow_w * 0.003;
+                    // Gölgelerde hafif yeşil-çamur sapmasını nötrle
+                    if luma < 0.20 {
+                        let sw = (0.20 - luma) / 0.20;
+                        g_out -= sw * 0.004;
+                        r_out += sw * 0.002;
                     }
 
                     table.push(RgbPixel {
