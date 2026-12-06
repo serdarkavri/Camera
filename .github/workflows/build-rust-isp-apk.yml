@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Compile Rust ISP (arm64-v8a) & Publish APK Release
+    name: Compile Rust ISP (S25 Ultra) & Publish APK Release
     runs-on: ubuntu-latest
 
     steps:
@@ -61,10 +61,13 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
 
-      - name: Rename APK for Release
+      - name: Prepare Release APK
         run: |
           mkdir -p release_assets
-          cp app/build/outputs/apk/debug/*.apk release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
+          APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          echo "Found APK: $APK_SRC"
+          cp "$APK_SRC" release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
+          ls -lh release_assets/
 
       - name: Upload S25 Ultra Rust ISP APK Artifact
         uses: actions/upload-artifact@v4
@@ -74,12 +77,13 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v0.3.0-rust-isp-build-${{ github.run_number }}
-          name: "GrapheneOS Camera + Rust ISP v0.3.0 (Build #${{ github.run_number }})"
-          body_path: README.md
-          files: release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
-          prerelease: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v0.3.0-s25ultra-b${{ github.run_number }}"
+          gh release create "$TAG" \
+            release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk \
+            --target "${{ github.sha }}" \
+            --title "GrapheneOS Camera + Rust ISP v0.3.0 (S25 Ultra Optimized - Build #${{ github.run_number }})" \
+            --notes-file README.md \
+            --prerelease
