@@ -1,0 +1,77 @@
+name: Build GrapheneOS Camera + Rust ISP APK
+
+on:
+  push:
+    branches:
+      - rust-isp-s25ultra
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Compile Rust ISP (arm64-v8a) & Assemble Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Fork Repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27 & Build Tools
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Setup Rust Toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo & Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            isp_core/target
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-rust-gradle-${{ hashFiles('**/Cargo.lock', '**/libs.versions.toml', '**/*.gradle.kts') }}
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Build Rust ISP Core (libisp_core.so - NEON + FP16)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cd isp_core
+          RUSTFLAGS="-C target-cpu=generic -C target-feature=+neon,+fp16" \
+            cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release
+          cd ..
+          ls -lh app/src/main/jniLibs/arm64-v8a/libisp_core.so
+
+      - name: Adjust Gradle SDK Versions for CI Runner Compatibility
+        run: |
+          python3 scripts/ci_prepare_gradle.py
+
+      - name: Grant Execute Permission for Gradlew
+        run: chmod +x gradlew
+
+      - name: Assemble Debug APK (Signed with Debug Key)
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload S25 Ultra Rust ISP APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrapheneOS-Camera-RustISP-S25Ultra-debug
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 30
