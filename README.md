@@ -40,3 +40,11 @@ Bu proje, **GrapheneOS/Camera** uygulamasının gizlilik ve güvenlik mimarisini
    * `tonemap.rs` & `lut.rs`: ACES Filmic ton haritalama ve 33³ tetrahedral 3D LUT.
 2. **Android / Kotlin Köprü Katmanı (`app.grapheneos.camera.isp`):**
    * `CameraHardwareDiagnostics.kt`, `Camera2RawCaptureController.kt`, `HybridCameraModeManager.kt`, `NaturalRawMediaSaver.kt`, `DirectBufferPool.kt`, `NativeIspBridge.kt`.
+
+---
+
+## Faz 4 UI Kontrolleri (Natural RAW Modu)
+* **RAW ISP Geçiş Düğmesi:** Ana kamera ekranının sağ üst köşesindeki altın renkli **RAW ISP** düğmesiyle tek dokunuşta Rust ISP motoruna geçiş yapılır; **← AUTO** düğmesiyle GrapheneOS CameraX moduna dönülür.
+* **Canlı EV Pozlama Kontrolü:** `-2.0 EV` ile `+2.0 EV` arasında `0.1 EV` adımlarla doğrusal pozlama telafisi.
+* **YCbCr Kenar Korumalı Denoise Kaydırıcısı:** `0.00` (tam ham doku) ile `1.00` arasında gürültü azaltma kontrolü.
+* **DNG & 3D LUT Anahtarları:** Tek dokunuşla eşzamanlı sıkıştırılmamış **Adobe DNG** kaydı ve **33³ Tetrahedral 3D LUT** renk derecelendirmesini açıp kapatma.

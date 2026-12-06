@@ -212,6 +212,18 @@
             android:excludeFromRecents="true"
             tools:ignore="DiscouragedApi" />
 
+    
+        <activity
+            android:name="app.grapheneos.camera.isp.NaturalRawCameraActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
+
+        <provider
+            android:name="app.grapheneos.camera.isp.NaturalRawUiInjectorProvider"
+            android:authorities="${applicationId}.naturalraw.injector"
+            android:exported="false" />
+
     </application>
 
 </manifest>
