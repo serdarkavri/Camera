@@ -1,3 +1,4 @@
+pub mod analyzer;
 pub mod perf;
 pub mod night;
 pub mod portrait;

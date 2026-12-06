@@ -1,0 +1,104 @@
+package app.grapheneos.camera.isp
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/**
+ * Tüm profesyonel kamera, vizör, Samsung ProVisual HAL / Rust ISP ve
+ * Snapdragon 8 Elite (SM8750-AC) performans tercihlerini kalıcı saklar.
+ */
+class CameraSettingsStore(context: Context) {
+
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences("m3e_camera_pro_settings", Context.MODE_PRIVATE)
+
+    // --- 1. Görüntü, Renk & HAL / Rust İş Birliği ---
+    var halEngineMode: Int
+        get() = prefs.getInt("hal_engine_mode", 0) // 0 = ProVisual HAL + Rust Hibrit, 1 = Saf Hızlı HAL
+        set(v) = prefs.edit().putInt("hal_engine_mode", v.coerceIn(0, 1)).apply()
+
+    var dynamicRangeProfile: Int
+        get() = prefs.getInt("dr_profile", RustComputationalBridge.DR_NATURAL) // 0=Doğal, 1=Geniş HDR, 2=Sinematik
+        set(v) = prefs.edit().putInt("dr_profile", v.coerceIn(0, 2)).apply()
+
+    var antiFlareEnabled: Boolean
+        get() = prefs.getBoolean("anti_flare", true)
+        set(v) = prefs.edit().putBoolean("anti_flare", v).apply()
+
+    var rust50MpNaturalEnabled: Boolean
+        get() = prefs.getBoolean("rust_50mp_natural", true)
+        set(v) = prefs.edit().putBoolean("rust_50mp_natural", v).apply()
+
+    var jpegQuality: Int
+        get() = prefs.getInt("jpeg_quality", 96) // 92, 96, 98
+        set(v) = prefs.edit().putInt("jpeg_quality", v.coerceIn(85, 100)).apply()
+
+    var stripExifPrivacy: Boolean
+        get() = prefs.getBoolean("strip_exif", true)
+        set(v) = prefs.edit().putBoolean("strip_exif", v).apply()
+
+    // --- 2. Vizör & Odak Araçları ---
+    var gridMode: Int
+        get() = prefs.getInt("grid_mode", 0) // 0 = Kapalı, 1 = 3x3, 2 = Altın Oran (Phi 1.618)
+        set(v) = prefs.edit().putInt("grid_mode", v.coerceIn(0, 2)).apply()
+
+    var showHistogram: Boolean
+        get() = prefs.getBoolean("show_histogram", false)
+        set(v) = prefs.edit().putBoolean("show_histogram", v).apply()
+
+    var showZebra: Boolean
+        get() = prefs.getBoolean("show_zebra", false)
+        set(v) = prefs.edit().putBoolean("show_zebra", v).apply()
+
+    var showFocusPeaking: Boolean
+        get() = prefs.getBoolean("show_focus_peaking", false)
+        set(v) = prefs.edit().putBoolean("show_focus_peaking", v).apply()
+
+    var showHorizonLevel: Boolean
+        get() = prefs.getBoolean("show_horizon_level", false)
+        set(v) = prefs.edit().putBoolean("show_horizon_level", v).apply()
+
+    // --- 3. Gece, Selfie & Video ---
+    var autoLowLightProtection: Boolean
+        get() = prefs.getBoolean("auto_low_light", true)
+        set(v) = prefs.edit().putBoolean("auto_low_light", v).apply()
+
+    var selfieIllumMode: Int
+        get() = prefs.getInt("selfie_illum", 0) // 0 = Oto, 1 = Açık, 2 = Kapalı
+        set(v) = prefs.edit().putInt("selfie_illum", v.coerceIn(0, 2)).apply()
+
+    var audioFocusProfile: Int
+        get() = prefs.getInt("audio_focus", 0) // 0 = Ses Odağı, 1 = Rüzgâr Kes, 2 = Doğal Stereo
+        set(v) = prefs.edit().putInt("audio_focus", v.coerceIn(0, 2)).apply()
+
+    var videoHighBitrate: Boolean
+        get() = prefs.getBoolean("video_high_bitrate", true)
+        set(v) = prefs.edit().putBoolean("video_high_bitrate", v).apply()
+
+    var videoSuperSteady: Boolean
+        get() = prefs.getBoolean("video_super_steady", true)
+        set(v) = prefs.edit().putBoolean("video_super_steady", v).apply()
+
+    var frontMirror: Boolean
+        get() = prefs.getBoolean("front_mirror", false)
+        set(v) = prefs.edit().putBoolean("front_mirror", v).apply()
+
+    // --- 4. Snapdragon 8 Elite (SM8750-AC) Donanım & Sistem ---
+    var perfProfile: Int
+        get() = prefs.getInt("perf_profile", RustComputationalBridge.PERF_BALANCED_5)
+        set(v) = prefs.edit().putInt("perf_profile", v.coerceIn(0, 2)).apply()
+
+    var highRefresh120Hz: Boolean
+        get() = prefs.getBoolean("high_refresh_120hz", true)
+        set(v) = prefs.edit().putBoolean("high_refresh_120hz", v).apply()
+
+    var hapticFeedback: Boolean
+        get() = prefs.getBoolean("haptic_feedback", true)
+        set(v) = prefs.edit().putBoolean("haptic_feedback", v).apply()
+
+    fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
+
+    fun resetToDefaults() {
+        prefs.edit().clear().apply()
+    }
+}

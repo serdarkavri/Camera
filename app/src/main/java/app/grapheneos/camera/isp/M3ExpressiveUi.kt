@@ -192,8 +192,14 @@ object M3eTheme {
     /**
      * Samsung Galaxy S25 Ultra 120Hz ekran tazeleme hızını kamera penceresinde aktif eder.
      */
-    fun enableHighRefreshRate(activity: Activity) {
+    fun enableHighRefreshRate(activity: Activity, enabled: Boolean = true) {
         try {
+            val lp = activity.window.attributes
+            if (!enabled) {
+                lp.preferredDisplayModeId = 0
+                activity.window.attributes = lp
+                return
+            }
             val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 activity.display
             } else {
@@ -205,7 +211,6 @@ object M3eTheme {
                 .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
                 .maxByOrNull { it.refreshRate }
             if (best != null && best.refreshRate > current.refreshRate) {
-                val lp = activity.window.attributes
                 lp.preferredDisplayModeId = best.modeId
                 activity.window.attributes = lp
             }
@@ -700,6 +705,29 @@ object M3eIcons {
                 val fm = tp.fontMetrics
                 val cy = h * 0.5f - (fm.ascent + fm.descent) / 2f
                 canvas.drawText("?", w * 0.5f, cy, tp)
+            }
+        }
+    }
+
+    fun settingsGear(ctx: Context, color: Int = Color.WHITE, sizeDp: Int = 22): Drawable {
+        val sz = M3eTheme.dp(ctx, sizeDp)
+        return object : VectorIcon(sz, color) {
+            override fun draw(canvas: Canvas) {
+                val w = bounds.width().toFloat()
+                val h = bounds.height().toFloat()
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                val p = strokePaint(w * 0.095f)
+                canvas.drawCircle(cx, cy, w * 0.16f, p)
+                canvas.drawCircle(cx, cy, w * 0.30f, p)
+                for (i in 0 until 8) {
+                    val ang = Math.toRadians((i * 45.0))
+                    val x1 = cx + (kotlin.math.cos(ang) * w * 0.31f).toFloat()
+                    val y1 = cy + (kotlin.math.sin(ang) * h * 0.31f).toFloat()
+                    val x2 = cx + (kotlin.math.cos(ang) * w * 0.43f).toFloat()
+                    val y2 = cy + (kotlin.math.sin(ang) * h * 0.43f).toFloat()
+                    canvas.drawLine(x1, y1, x2, y2, p)
+                }
             }
         }
     }

@@ -1,0 +1,447 @@
+package app.grapheneos.camera.isp
+
+import android.app.Activity
+import android.app.Dialog
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+
+object M3eSettingsSheet {
+
+    fun show(
+        activity: Activity,
+        settings: CameraSettingsStore,
+        onSettingsChanged: (requiresRebind: Boolean) -> Unit
+    ) {
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+        }
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = M3eTheme.roundedRect(activity, Color.parseColor("#F514161B"), 26, M3eTheme.STROKE_SUBTLE, 1)
+            setPadding(
+                M3eTheme.dp(activity, 18),
+                M3eTheme.dp(activity, 14),
+                M3eTheme.dp(activity, 18),
+                M3eTheme.dp(activity, 18)
+            )
+        }
+
+        // Üst tutamak
+        val handle = View(activity).apply {
+            background = M3eTheme.roundedRect(activity, Color.parseColor("#55FFFFFF"), 3)
+        }
+        root.addView(
+            handle,
+            LinearLayout.LayoutParams(M3eTheme.dp(activity, 38), M3eTheme.dp(activity, 4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = M3eTheme.dp(activity, 12)
+            }
+        )
+
+        // Başlık satırı
+        val headerRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        titleCol.addView(TextView(activity).apply {
+            text = "Pro Kamera Ayarları"
+            textSize = 17.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(M3eTheme.TEXT_PRIMARY)
+        })
+        titleCol.addView(TextView(activity).apply {
+            text = "Snapdragon 8 Elite (SM8750-AC) • ProVisual HAL + Rust ISP"
+            textSize = 11f
+            setTextColor(M3eTheme.RAW_ACCENT)
+        })
+        headerRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val closeBtn = TextView(activity).apply {
+            text = "Kapat"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(M3eTheme.ON_PRIMARY_CONTAINER)
+            gravity = Gravity.CENTER
+            background = M3eTheme.roundedRect(activity, M3eTheme.PRIMARY_CONTAINER, 16)
+            setPadding(M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 6), M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 6))
+            setOnClickListener { dialog.dismiss() }
+        }
+        headerRow.addView(closeBtn)
+        root.addView(
+            headerRow,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = M3eTheme.dp(activity, 12)
+            }
+        )
+
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+        }
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        fun addSectionHeader(title: String) {
+            val tv = TextView(activity).apply {
+                text = title
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(M3eTheme.SWITCH_ACTIVE)
+                setPadding(0, M3eTheme.dp(activity, 14), 0, M3eTheme.dp(activity, 6))
+            }
+            content.addView(tv)
+        }
+
+        fun addToggleRow(
+            title: String,
+            subtitle: String,
+            initial: Boolean,
+            requiresRebind: Boolean = false,
+            onToggle: (Boolean) -> Unit
+        ) {
+            var state = initial
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = M3eTheme.roundedRect(activity, Color.parseColor("#1D2026"), 14)
+                setPadding(M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 10))
+            }
+            val textCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            textCol.addView(TextView(activity).apply {
+                text = title
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(M3eTheme.TEXT_PRIMARY)
+            })
+            textCol.addView(TextView(activity).apply {
+                text = subtitle
+                textSize = 10.8f
+                setTextColor(M3eTheme.TEXT_MUTED)
+            })
+            row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = M3eTheme.dp(activity, 10)
+            })
+
+            val pill = TextView(activity).apply {
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minWidth = M3eTheme.dp(activity, 56)
+                setPadding(M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 5))
+            }
+
+            fun render() {
+                pill.text = if (state) "AÇIK" else "KAPALI"
+                pill.setTextColor(if (state) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_SECONDARY)
+                pill.background = M3eTheme.roundedRect(
+                    activity,
+                    if (state) M3eTheme.PRIMARY_CONTAINER else M3eTheme.SURFACE_DARK,
+                    14
+                )
+            }
+            render()
+
+            row.addView(pill)
+            row.setOnClickListener {
+                state = !state
+                render()
+                onToggle(state)
+                onSettingsChanged(requiresRebind)
+            }
+            content.addView(
+                row,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = M3eTheme.dp(activity, 7)
+                }
+            )
+        }
+
+        fun addSegmentRow(
+            title: String,
+            subtitle: String,
+            options: List<String>,
+            initialIdx: Int,
+            requiresRebind: Boolean = false,
+            onSelect: (Int) -> Unit
+        ) {
+            var current = initialIdx.coerceIn(0, options.size - 1)
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = M3eTheme.roundedRect(activity, Color.parseColor("#1D2026"), 14)
+                setPadding(M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10))
+            }
+            card.addView(TextView(activity).apply {
+                text = title
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(M3eTheme.TEXT_PRIMARY)
+            })
+            card.addView(TextView(activity).apply {
+                text = subtitle
+                textSize = 10.8f
+                setTextColor(M3eTheme.TEXT_MUTED)
+            })
+
+            val segRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(0, M3eTheme.dp(activity, 8), 0, 0)
+            }
+            val buttons = mutableListOf<TextView>()
+
+            fun render() {
+                buttons.forEachIndexed { idx, tv ->
+                    val active = (idx == current)
+                    tv.setTextColor(if (active) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_PRIMARY)
+                    tv.background = M3eTheme.roundedRect(
+                        activity,
+                        if (active) M3eTheme.PRIMARY_CONTAINER else M3eTheme.SURFACE_DARK,
+                        13
+                    )
+                }
+            }
+
+            options.forEachIndexed { idx, label ->
+                val tv = TextView(activity).apply {
+                    text = label
+                    textSize = 11.2f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setPadding(M3eTheme.dp(activity, 8), M3eTheme.dp(activity, 7), M3eTheme.dp(activity, 8), M3eTheme.dp(activity, 7))
+                    setOnClickListener {
+                        if (current != idx) {
+                            current = idx
+                            render()
+                            onSelect(idx)
+                            onSettingsChanged(requiresRebind)
+                        }
+                    }
+                }
+                buttons.add(tv)
+                segRow.addView(
+                    tv,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = M3eTheme.dp(activity, 6)
+                    }
+                )
+            }
+            render()
+            card.addView(segRow)
+            content.addView(
+                card,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = M3eTheme.dp(activity, 7)
+                }
+            )
+        }
+
+        // ==================== 1. GÖRÜNTÜ, RENK & HAL İŞ BİRLİĞİ ====================
+        addSectionHeader("GÖRÜNTÜ, RENK & PROVISUAL HAL")
+
+        addSegmentRow(
+            title = "Görüntü İşleme Motoru",
+            subtitle = "Samsung ProVisual HAL + Qualcomm Spectra + Rust ISP dengesi",
+            options = listOf("HAL + Rust Hibrit", "Hızlı Saf HAL"),
+            initialIdx = settings.halEngineMode
+        ) { settings.halEngineMode = it }
+
+        addSegmentRow(
+            title = "Dinamik Aralık Profili",
+            subtitle = "Gölge açma, parlama koruması ve doğal renk eğrisi",
+            options = listOf("Doğal", "Geniş HDR", "Sinematik"),
+            initialIdx = settings.dynamicRangeProfile
+        ) { settings.dynamicRangeProfile = it }
+
+        addToggleRow(
+            title = "Anti-Flare (Parlama Bastırma)",
+            subtitle = "Sokak lambası ve güçlü ışıkların lens yansıma pusunu temizler",
+            initial = settings.antiFlareEnabled
+        ) { settings.antiFlareEnabled = it }
+
+        addToggleRow(
+            title = "50MP Rust Doğal Doku",
+            subtitle = "50MP çekimlerde yapay keskinleştirmeyi yumuşatıp doğal doku korur",
+            initial = settings.rust50MpNaturalEnabled
+        ) { settings.rust50MpNaturalEnabled = it }
+
+        val qOptions = listOf(92, 96, 98)
+        val qIdx = qOptions.indexOf(settings.jpegQuality).coerceAtLeast(1)
+        addSegmentRow(
+            title = "JPEG Kayıt Kalitesi",
+            subtitle = "Yüksek kalite daha fazla detay, düşük kalite daha küçük dosya",
+            options = listOf("%92", "%96", "%98"),
+            initialIdx = qIdx,
+            requiresRebind = true
+        ) { settings.jpegQuality = qOptions[it] }
+
+        addToggleRow(
+            title = "Gizlilik: EXIF Temizleme",
+            subtitle = "Konum, cihaz kimliği ve lens seri bilgilerini RAW/JPEG'den temizler",
+            initial = settings.stripExifPrivacy
+        ) { settings.stripExifPrivacy = it }
+
+        // ==================== 2. VİZÖR & ODAK ARAÇLARI ====================
+        addSectionHeader("VİZÖR & ODAK ARAÇLARI (ZERO-COST RUST)")
+
+        addSegmentRow(
+            title = "Kılavuz Izgara",
+            subtitle = "Kompozisyon ve insan yüzü için Üçler Kuralı veya Altın Oran (φ 1.618)",
+            options = listOf("Kapalı", "3×3 Izgara", "Altın Oran φ"),
+            initialIdx = settings.gridMode
+        ) { settings.gridMode = it }
+
+        addToggleRow(
+            title = "Canlı RGB Histogram",
+            subtitle = "Pozlama ve renk dengesini vizörde gerçek zamanlı gösterir",
+            initial = settings.showHistogram
+        ) { settings.showHistogram = it }
+
+        addToggleRow(
+            title = "Zebra (Patlama Uyarısı)",
+            subtitle = "Aşırı parlayan beyaz alanları kırmızı çizgilerle işaretler",
+            initial = settings.showZebra
+        ) { settings.showZebra = it }
+
+        addToggleRow(
+            title = "Focus Peaking (Odak Zirvesi)",
+            subtitle = "Netleşen kenar ve yüz hatlarını canlı turkuaz vurgularla gösterir",
+            initial = settings.showFocusPeaking
+        ) { settings.showFocusPeaking = it }
+
+        addToggleRow(
+            title = "Su Terazisi (Ufuk Çizgisi)",
+            subtitle = "360° tam düz ufuk hizalaması (hizalanınca yeşil yanar)",
+            initial = settings.showHorizonLevel
+        ) { settings.showHorizonLevel = it }
+
+        // ==================== 3. GECE, SELFIE & VİDEO ====================
+        addSectionHeader("GECE, SELFIE & VİDEO")
+
+        addToggleRow(
+            title = "Otomatik Düşük Işık Koruması",
+            subtitle = "Karanlık ortamı algılayıp fotoğraf ve videoda gürültüyü azaltır",
+            initial = settings.autoLowLightProtection
+        ) { settings.autoLowLightProtection = it }
+
+        addSegmentRow(
+            title = "Selfie Illumination (4500K)",
+            subtitle = "Gece ön kamera çekiminde yüzü doğal stüdyo ekran ışığıyla aydınlatır",
+            options = listOf("Oto", "Açık", "Kapalı"),
+            initialIdx = settings.selfieIllumMode
+        ) { settings.selfieIllumMode = it }
+
+        addSegmentRow(
+            title = "Video Ses Odağı (DSP)",
+            subtitle = "Konuşurken insan sesine odaklanır, rüzgâr ve ortam gürültüsünü keser",
+            options = listOf("Ses Odağı", "Rüzgâr Kes", "Stereo"),
+            initialIdx = settings.audioFocusProfile
+        ) { settings.audioFocusProfile = it }
+
+        addToggleRow(
+            title = "Yüksek Video Bit Hızı (48 Mbps)",
+            subtitle = "4K60 için 48Mbps, 4K30 için 34Mbps; kapalıysa pil/alan tasarrufu",
+            initial = settings.videoHighBitrate,
+            requiresRebind = true
+        ) { settings.videoHighBitrate = it }
+
+        addToggleRow(
+            title = "Süper Sabit Video (OIS + EIS)",
+            subtitle = "360° elde çekimlerde önizleme ve kayıt sabitlemesi",
+            initial = settings.videoSuperSteady,
+            requiresRebind = true
+        ) { settings.videoSuperSteady = it }
+
+        addToggleRow(
+            title = "Ön Kamera Aynalama",
+            subtitle = "Kapalıyken tişört/tabela yazıları ters çıkmaz (Foto + Video)",
+            initial = settings.frontMirror,
+            requiresRebind = true
+        ) { settings.frontMirror = it }
+
+        // ==================== 4. SNAPDRAGON 8 ELITE & SİSTEM ====================
+        addSectionHeader("SNAPDRAGON 8 ELITE (SM8750-AC) & SİSTEM")
+
+        addSegmentRow(
+            title = "Oryon V2 İşlemci & Pil Profili",
+            subtitle = "2 çekirdek daima 120Hz arayüze ayrılır; işleme hızını ve ısınmayı dengeler",
+            options = listOf("Pil (3 Çek.)", "Dengeli (5)", "Oryon Max (6)"),
+            initialIdx = settings.perfProfile
+        ) {
+            settings.perfProfile = it
+            if (RustComputationalBridge.isNativeReady) {
+                RustComputationalBridge.setPerformanceProfile(it)
+            }
+        }
+
+        addToggleRow(
+            title = "120Hz Akıcı Arayüz Kilidi",
+            subtitle = "Kamera penceresinde S25 Ultra 120Hz tazeleme hızını korur",
+            initial = settings.highRefresh120Hz
+        ) { settings.highRefresh120Hz = it }
+
+        addToggleRow(
+            title = "Dokunsal Geri Bildirim (Haptic)",
+            subtitle = "Deklanşör ve lens geçişlerinde hassas titreşim tepkisi",
+            initial = settings.hapticFeedback
+        ) { settings.hapticFeedback = it }
+
+        // Sıfırlama düğmesi
+        val resetBtn = TextView(activity).apply {
+            text = "Tüm Ayarları Varsayılana Sıfırla"
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(M3eTheme.VIDEO_RED)
+            gravity = Gravity.CENTER
+            background = M3eTheme.roundedRect(activity, Color.parseColor("#22FF453A"), 14, Color.parseColor("#44FF453A"), 1)
+            setPadding(0, M3eTheme.dp(activity, 11), 0, M3eTheme.dp(activity, 11))
+            setOnClickListener {
+                settings.resetToDefaults()
+                if (RustComputationalBridge.isNativeReady) {
+                    RustComputationalBridge.setPerformanceProfile(settings.perfProfile)
+                }
+                onSettingsChanged(true)
+                Toast.makeText(activity, "Tüm kamera ayarları sıfırlandı.", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+        }
+        content.addView(
+            resetBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = M3eTheme.dp(activity, 12)
+                bottomMargin = M3eTheme.dp(activity, 6)
+            }
+        )
+
+        scroll.addView(content)
+        val maxH = (activity.resources.displayMetrics.heightPixels * 0.72f).toInt()
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxH))
+
+        val container = FrameLayout(activity).apply {
+            setPadding(M3eTheme.dp(activity, 8), 0, M3eTheme.dp(activity, 8), M3eTheme.dp(activity, 8))
+            addView(root, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+
+        dialog.setContentView(container)
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.show()
+    }
+}

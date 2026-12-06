@@ -1,25 +1,46 @@
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-static ISP_POOL: OnceLock<ThreadPool> = OnceLock::new();
+/// 0 = Pil Dostu (3 çekirdek), 1 = Dengeli (5 çekirdek), 2 = Maksimum Oryon V2 (6 çekirdek)
+/// Snapdragon 8 Elite (SM8750-AC) 8 çekirdeklidir; 2 çekirdek daima 120Hz RenderThread ve
+/// Samsung ProVisual HAL önizlemesine ayrılır.
+static ACTIVE_PERF_PROFILE: AtomicU8 = AtomicU8::new(1);
+
+static POOL_ECO: OnceLock<ThreadPool> = OnceLock::new();
+static POOL_BALANCED: OnceLock<ThreadPool> = OnceLock::new();
+static POOL_MAX: OnceLock<ThreadPool> = OnceLock::new();
+
 static SRGB_TO_LIN_LUT: OnceLock<[f32; 256]> = OnceLock::new();
 static LIN_TO_SRGB_LUT: OnceLock<[u8; 4096]> = OnceLock::new();
 
-/// Snapdragon 8 Elite (8 çekirdek) için dengeli iş parçacığı havuzu:
-/// 2 çekirdeği Android 120Hz UI / RenderThread ve Camera2 HAL önizlemesi için boş bırakır,
-/// kalan 4-6 çekirdeği maksimum verim ve düşük ısınma ile görüntü işleme için kullanır.
+pub fn set_performance_profile(profile: u8) {
+    ACTIVE_PERF_PROFILE.store(profile.min(2), Ordering::Relaxed);
+}
+
+pub fn get_performance_profile() -> u8 {
+    ACTIVE_PERF_PROFILE.load(Ordering::Relaxed)
+}
+
+fn build_pool(target_threads: usize, prefix: &'static str) -> ThreadPool {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    let max_safe = logical.saturating_sub(2).clamp(2, 6);
+    let workers = target_threads.min(max_safe).max(2);
+    ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(move |i| format!("{}-{}", prefix, i))
+        .build()
+        .expect("ISP Rayon thread pool baslatilamadi")
+}
+
 pub fn get_isp_pool() -> &'static ThreadPool {
-    ISP_POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(6);
-        let workers = logical.saturating_sub(2).clamp(4, 6);
-        ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|i| format!("rust-isp-{}", i))
-            .build()
-            .expect("ISP Rayon thread pool baslatilamadi")
-    })
+    match ACTIVE_PERF_PROFILE.load(Ordering::Relaxed) {
+        0 => POOL_ECO.get_or_init(|| build_pool(3, "oryon-eco")),
+        2 => POOL_MAX.get_or_init(|| build_pool(6, "oryon-max")),
+        _ => POOL_BALANCED.get_or_init(|| build_pool(5, "oryon-bal")),
+    }
 }
 
 /// Hızlı ve dalgasız exp(-x) yaklaşımı (x >= 0.0).
@@ -37,7 +58,6 @@ pub fn fast_exp_neg(x: f32) -> f32 {
     1.0 / (t4 * t4)
 }
 
-/// Ön hesaplanmış sRGB u8 -> Linear f32 [0.0..1.0] tablosu (döngü içinde powf çağrısı sıfır)
 #[inline(always)]
 pub fn srgb_to_linear_lut() -> &'static [f32; 256] {
     SRGB_TO_LIN_LUT.get_or_init(|| {
@@ -54,7 +74,6 @@ pub fn srgb_to_linear_lut() -> &'static [f32; 256] {
     })
 }
 
-/// Ön hesaplanmış Linear f32 [0.0..1.0] -> sRGB u8 tablosu (4096 adım = 12-bit hassasiyet)
 #[inline(always)]
 pub fn linear_to_srgb_lut() -> &'static [u8; 4096] {
     LIN_TO_SRGB_LUT.get_or_init(|| {
