@@ -28,7 +28,7 @@ impl Lut3D {
                     let sat_boost = 1.02 - skin_ness * 0.06 - redness * 0.08;
                     let mut r_out = luma + (r - luma) * sat_boost;
                     let mut g_out = luma + (g - luma) * sat_boost;
-                    let mut b_out = luma + (b - luma) * sat_boost;
+                    let b_out = luma + (b - luma) * sat_boost;
 
                     // Kızarıklık (red/magenta) dengelemesi
                     r_out -= skin_ness * redness * 0.018;
