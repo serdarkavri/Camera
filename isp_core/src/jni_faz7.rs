@@ -25,6 +25,7 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ni
     handle: jlong,
     rgba_buf: JByteBuffer,
     gyro_stability: jfloat,
+    ev_offset: jfloat,
 ) -> jboolean {
     if handle == 0 {
         return JNI_FALSE;
@@ -40,7 +41,7 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ni
 
     let session = unsafe { &mut *(handle as *mut NightSession) };
     let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
-    if session.add_rgba_frame(slice, gyro_stability) {
+    if session.add_rgba_frame(slice, gyro_stability, ev_offset) {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -53,6 +54,7 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ni
     _class: JClass,
     handle: jlong,
     out_rgba_buf: JByteBuffer,
+    mode: jint,
 ) -> jboolean {
     if handle == 0 {
         return JNI_FALSE;
@@ -68,7 +70,7 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ni
     };
 
     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-    if session.finalize_to_rgba(out_slice) {
+    if session.finalize_to_rgba(out_slice, mode) {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -99,6 +101,8 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_po
     focus_cy: jfloat,
     focus_rx: jfloat,
     focus_ry: jfloat,
+    has_face: jboolean,
+    eye_dist_px: jfloat,
     blur_strength: jfloat,
 ) -> jboolean {
     if width < 32 || height < 32 {
@@ -122,6 +126,8 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_po
         focus_cy,
         focus_rx,
         focus_ry,
+        has_face != 0,
+        eye_dist_px,
         blur_strength,
     ) {
         JNI_TRUE

@@ -6,6 +6,10 @@ import java.nio.ByteBuffer
 object RustComputationalBridge {
     private const val TAG = "RustCompBridge"
 
+    const val MODE_NIGHT_HDR = 0
+    const val MODE_DAY_HDR = 1
+    const val MODE_TELEPHOTO_CLARITY = 2
+
     @Volatile
     var isNativeReady: Boolean = false
         private set
@@ -21,8 +25,19 @@ object RustComputationalBridge {
     }
 
     external fun nightCreateSession(width: Int, height: Int): Long
-    external fun nightAddFrame(handle: Long, rgbaBuffer: ByteBuffer, gyroStability: Float): Boolean
-    external fun nightFinalizeAndFree(handle: Long, outRgbaBuffer: ByteBuffer): Boolean
+    external fun nightAddFrame(
+        handle: Long,
+        rgbaBuffer: ByteBuffer,
+        gyroStability: Float,
+        evOffset: Float
+    ): Boolean
+
+    external fun nightFinalizeAndFree(
+        handle: Long,
+        outRgbaBuffer: ByteBuffer,
+        mode: Int
+    ): Boolean
+
     external fun nightAbortSession(handle: Long)
 
     external fun portraitBokehInPlace(
@@ -33,6 +48,8 @@ object RustComputationalBridge {
         focusCy: Float,
         focusRx: Float,
         focusRy: Float,
+        hasFace: Boolean,
+        eyeDistPx: Float,
         blurStrength: Float
     ): Boolean
 
