@@ -15,18 +15,19 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 /**
  * GrapheneOS'un mevcut MainActivity / XML kaynak kodlarını bozmadan (sıfır merge çakışması)
- * kamera ekranının üst köşesine "RAW ISP" geçiş düğmesi ekler.
+ * kamera ekranının sağ üst köşesine "PRO AUTO" (S25 Ultra HAL) ve "RAW ISP" (Rust ISP) düğmelerini ekler.
  */
 class NaturalRawUiInjectorProvider : ContentProvider() {
 
     companion object {
-        private const val BUTTON_TAG = "graphene_rust_isp_launcher_pill"
+        private const val CONTAINER_TAG = "graphene_rust_isp_launcher_bar"
     }
 
     override fun onCreate(): Boolean {
@@ -35,7 +36,7 @@ class NaturalRawUiInjectorProvider : ContentProvider() {
             override fun onActivityResumed(activity: Activity) {
                 val simpleName = activity.javaClass.simpleName
                 if (simpleName == "MainActivity" || simpleName == "CaptureActivity") {
-                    attachNaturalRawPill(activity)
+                    attachLauncherBar(activity)
                 }
             }
 
@@ -49,21 +50,43 @@ class NaturalRawUiInjectorProvider : ContentProvider() {
         return true
     }
 
-    private fun attachNaturalRawPill(activity: Activity) {
+    private fun attachLauncherBar(activity: Activity) {
         val contentRoot = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
-        if (contentRoot.findViewWithTag<TextView>(BUTTON_TAG) != null) return
+        if (contentRoot.findViewWithTag<LinearLayout>(CONTAINER_TAG) != null) return
 
         val dm = activity.resources.displayMetrics
-        fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), dm).toInt()
+        fun dp(v: Int): Int =
+            TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), dm).toInt()
 
-        val pill = TextView(activity).apply {
-            tag = BUTTON_TAG
-            text = "RAW ISP"
-            textSize = 12f
+        val bar = LinearLayout(activity).apply {
+            tag = CONTAINER_TAG
+            orientation = LinearLayout.HORIZONTAL
+            elevation = dp(12).toFloat()
+        }
+
+        val proAutoPill = TextView(activity).apply {
+            text = "PRO AUTO"
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#0D1117"))
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            elevation = dp(12).toFloat()
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#E64FC3F7"))
+                setStroke(dp(1), Color.parseColor("#FFFFFFFF"))
+            }
+            setOnClickListener {
+                activity.startActivity(Intent(activity, HardwareAutoCameraActivity::class.java))
+            }
+        }
+
+        val rawIspPill = TextView(activity).apply {
+            text = "RAW ISP"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#0D1117"))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(18).toFloat()
@@ -71,10 +94,18 @@ class NaturalRawUiInjectorProvider : ContentProvider() {
                 setStroke(dp(1), Color.parseColor("#FFFFFFFF"))
             }
             setOnClickListener {
-                val intent = Intent(activity, NaturalRawCameraActivity::class.java)
-                activity.startActivity(intent)
+                activity.startActivity(Intent(activity, NaturalRawCameraActivity::class.java))
             }
         }
+
+        bar.addView(proAutoPill)
+        bar.addView(
+            rawIspPill,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) }
+        )
 
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -82,12 +113,12 @@ class NaturalRawUiInjectorProvider : ContentProvider() {
             Gravity.TOP or Gravity.END
         ).apply {
             topMargin = dp(56)
-            marginEnd = dp(14)
+            marginEnd = dp(12)
         }
 
-        contentRoot.addView(pill, params)
+        contentRoot.addView(bar, params)
 
-        ViewCompat.setOnApplyWindowInsetsListener(pill) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(bar) { v, insets ->
             val topInset = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
             val lp = v.layoutParams as? FrameLayout.LayoutParams
             if (lp != null) {

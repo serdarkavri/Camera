@@ -92,6 +92,7 @@ android {
 }
 
 dependencies {
+    implementation("androidx.camera:camera-extensions:1.7.0")
     implementation(libs.androidx.appcompat)
     implementation(libs.material)
     implementation(libs.androidx.constraintlayout)

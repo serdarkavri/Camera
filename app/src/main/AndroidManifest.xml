@@ -224,6 +224,13 @@
             android:authorities="${applicationId}.naturalraw.injector"
             android:exported="false" />
 
+    
+        <activity
+            android:name="app.grapheneos.camera.isp.HardwareAutoCameraActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
+
     </application>
 
 </manifest>
