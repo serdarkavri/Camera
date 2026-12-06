@@ -40,54 +40,35 @@ pub fn demosaic_mhc(
                 let sw = at(bayer, width, height, ix - 1, iy + 1);
                 let se = at(bayer, width, height, ix + 1, iy + 1);
 
+                // Dengeli gradyan katsayısı (0.72): Uzak dokuyu korurken yakın planda aşırı mikro-keskinliği önler
                 let (r, g, b) = match color_type {
                     0 => {
-                        let g_est = (2.0 * (n1 + s1 + w1 + e1)
-                            + 4.0 * c
-                            - (n2 + s2 + w2 + e2))
-                            * 0.125;
-                        let b_est = (2.0 * (nw + ne + sw + se)
-                            + 6.0 * c
-                            - 1.5 * (n2 + s2 + w2 + e2))
-                            * 0.125;
-                        (c, g_est, b_est)
+                        let g_base = 0.25 * (n1 + s1 + w1 + e1);
+                        let g_corr = (c - 0.25 * (n2 + s2 + w2 + e2)) * 0.36;
+                        let b_base = 0.25 * (nw + ne + sw + se);
+                        let b_corr = (c - 0.25 * (n2 + s2 + w2 + e2)) * 0.54;
+                        (c, g_base + g_corr, b_base + b_corr)
                     }
                     1 => {
-                        let r_est = (4.0 * (w1 + e1)
-                            + 5.0 * c
-                            - (w2 + e2 + nw + ne + sw + se)
-                            + 0.5 * (n2 + s2))
-                            * 0.125;
-                        let b_est = (4.0 * (n1 + s1)
-                            + 5.0 * c
-                            - (n2 + s2 + nw + ne + sw + se)
-                            + 0.5 * (w2 + e2))
-                            * 0.125;
-                        (r_est, c, b_est)
+                        let r_base = 0.5 * (w1 + e1);
+                        let r_corr = (c - 0.125 * (w2 + e2 + nw + ne + sw + se) + 0.0625 * (n2 + s2)) * 0.45;
+                        let b_base = 0.5 * (n1 + s1);
+                        let b_corr = (c - 0.125 * (n2 + s2 + nw + ne + sw + se) + 0.0625 * (w2 + e2)) * 0.45;
+                        (r_base + r_corr, c, b_base + b_corr)
                     }
                     2 => {
-                        let r_est = (4.0 * (n1 + s1)
-                            + 5.0 * c
-                            - (n2 + s2 + nw + ne + sw + se)
-                            + 0.5 * (w2 + e2))
-                            * 0.125;
-                        let b_est = (4.0 * (w1 + e1)
-                            + 5.0 * c
-                            - (w2 + e2 + nw + ne + sw + se)
-                            + 0.5 * (n2 + s2))
-                            * 0.125;
-                        (r_est, c, b_est)
+                        let r_base = 0.5 * (n1 + s1);
+                        let r_corr = (c - 0.125 * (n2 + s2 + nw + ne + sw + se) + 0.0625 * (w2 + e2)) * 0.45;
+                        let b_base = 0.5 * (w1 + e1);
+                        let b_corr = (c - 0.125 * (w2 + e2 + nw + ne + sw + se) + 0.0625 * (n2 + s2)) * 0.45;
+                        (r_base + r_corr, c, b_base + b_corr)
                     }
                     _ => {
-                        let g_est = (2.0 * (n1 + s1 + w1 + e1)
-                            + 4.0 * c
-                            - (n2 + s2 + w2 + e2))
-                            * 0.125;
-                        let r_est = (2.0 * (nw + ne + sw + se)
-                            + 6.0 * c
-                            - 1.5 * (n2 + s2 + w2 + e2))
-                            * 0.125;
-                        (r_est, g_est, c)
+                        let g_base = 0.25 * (n1 + s1 + w1 + e1);
+                        let g_corr = (c - 0.25 * (n2 + s2 + w2 + e2)) * 0.36;
+                        let r_base = 0.25 * (nw + ne + sw + se);
+                        let r_corr = (c - 0.25 * (n2 + s2 + w2 + e2)) * 0.54;
+                        (r_base + r_corr, g_base + g_corr, c)
                     }
                 };
 

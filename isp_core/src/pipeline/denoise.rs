@@ -1,6 +1,18 @@
 use super::types::RgbPixel;
 use rayon::prelude::*;
 
+/// YCbCr uzayında insan teni bölgesini tanıyarak:
+/// - Gözenek/mikro pürüzleri plastikleştirmeden doğal biçimde yumuşatır,
+/// - Göz, kirpik, saç ve kıyafet kenarlarını tam keskinliğinde korur.
+#[inline(always)]
+fn skin_confidence(cb: f32, cr: f32) -> f32 {
+    // Doğal insan teni krominans merkezi (BT.709 normalize)
+    let d_cb = (cb - (-0.075)) / 0.065;
+    let d_cr = (cr - 0.115) / 0.075;
+    let dist2 = d_cb * d_cb + d_cr * d_cr;
+    (-dist2 * 0.85).exp().clamp(0.0, 1.0)
+}
+
 pub fn denoise_ycbcr_edge_preserving(
     rgb: &mut [RgbPixel],
     width: usize,
@@ -30,9 +42,8 @@ pub fn denoise_ycbcr_edge_preserving(
     let mut cb_denoised = cb_plane.clone();
     let mut cr_denoised = cr_plane.clone();
 
-    let sigma_luma = 0.025 * strength;
-    let sigma_chroma = 0.085 * strength;
-    let inv_2_sigma_luma2 = 1.0 / (2.0 * sigma_luma * sigma_luma + 1e-7);
+    let base_sigma_luma = 0.024 * strength.max(0.15);
+    let sigma_chroma = 0.095 * strength.max(0.20);
     let inv_2_sigma_chroma2 = 1.0 / (2.0 * sigma_chroma * sigma_chroma + 1e-7);
 
     y_denoised
@@ -49,6 +60,11 @@ pub fn denoise_ycbcr_edge_preserving(
                 let cy = y_plane[c_idx];
                 let ccb = cb_plane[c_idx];
                 let ccr = cr_plane[c_idx];
+
+                let skin_w = skin_confidence(ccb, ccr);
+                // Ten bölgelerinde parlaklık geçişlerini daha pürüzsüz yap, ancak yüksek kontrastlı kenarları (göz/saç) koru
+                let sigma_luma = base_sigma_luma * (1.0 + skin_w * 0.85);
+                let inv_2_sigma_luma2 = 1.0 / (2.0 * sigma_luma * sigma_luma + 1e-7);
 
                 let mut w_y_sum = 0.0f32;
                 let mut acc_y = 0.0f32;
@@ -70,24 +86,24 @@ pub fn denoise_ycbcr_edge_preserving(
 
                         let spatial_w = match kx * kx + ky * ky {
                             0 => 1.0,
-                            1 => 0.85,
-                            2 => 0.70,
-                            4 => 0.50,
-                            5 => 0.35,
-                            _ => 0.20,
+                            1 => 0.88,
+                            2 => 0.74,
+                            4 => 0.55,
+                            5 => 0.40,
+                            _ => 0.25,
                         };
 
-                        if kx.abs() <= 1 && ky.abs() <= 1 {
-                            let dy = ny_val - cy;
+                        let dy = ny_val - cy;
+                        // Ten bölgesinde 5x5 pencereyi, diğer bölgelerde 3x3 pencereyi kullan
+                        if skin_w > 0.35 || (kx.abs() <= 1 && ky.abs() <= 1) {
                             let wy = spatial_w * (-dy * dy * inv_2_sigma_luma2).exp();
                             acc_y += ny_val * wy;
                             w_y_sum += wy;
                         }
 
-                        let dy_guide = ny_val - cy;
                         let dcb = ncb_val - ccb;
                         let dcr = ncr_val - ccr;
-                        let dist2 = dy_guide * dy_guide * 2.0 + dcb * dcb + dcr * dcr;
+                        let dist2 = dy * dy * 2.0 + dcb * dcb + dcr * dcr;
                         let wc = spatial_w * (-dist2 * inv_2_sigma_chroma2).exp();
 
                         acc_cb += ncb_val * wc;
@@ -97,7 +113,9 @@ pub fn denoise_ycbcr_edge_preserving(
                 }
 
                 let filtered_y = acc_y / w_y_sum.max(1e-6);
-                y_row[x] = cy * 0.40 + filtered_y * 0.60;
+                // Ten bölgesinde %78 yumuşatılmış + %22 orijinal mikro doku (doğal cilt dokusu korunur)
+                let blend_filtered = (0.55 + skin_w * 0.23).clamp(0.45, 0.78);
+                y_row[x] = cy * (1.0 - blend_filtered) + filtered_y * blend_filtered;
                 cb_row[x] = acc_cb / w_c_sum.max(1e-6);
                 cr_row[x] = acc_cr / w_c_sum.max(1e-6);
             }

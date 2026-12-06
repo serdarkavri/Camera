@@ -18,15 +18,24 @@ impl Lut3D {
                     let b = b_i as f32 / max_idx;
 
                     let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    let sat_boost = 1.04;
-                    let r_out = (luma + (r - luma) * sat_boost).clamp(0.0, 1.0);
-                    let g_out = (luma + (g - luma) * sat_boost).clamp(0.0, 1.0);
-                    let b_out = (luma + (b - luma) * (sat_boost * 0.98)).clamp(0.0, 1.0);
+
+                    // Ten tonu yakınlığı (kırmızı > yeşil > mavi)
+                    let skin_ness = ((r - g).max(0.0) * 2.5 * (g - b).max(0.0) * 3.0).clamp(0.0, 1.0);
+
+                    // Ten bölgelerinde aşırı doygunluğu engelle, hafif sıcak ve canlı kan dolaşımı tonu ver
+                    let sat_boost = 1.03 - skin_ness * 0.04;
+                    let mut r_out = luma + (r - luma) * sat_boost;
+                    let mut g_out = luma + (g - luma) * sat_boost;
+                    let mut b_out = luma + (b - luma) * (sat_boost * 0.99);
+
+                    // İç mekan florasan/LED ışığındaki yeşilimsi ten sapmasını dengele
+                    r_out += skin_ness * 0.012;
+                    g_out -= skin_ness * 0.006;
 
                     table.push(RgbPixel {
-                        r: r_out,
-                        g: g_out,
-                        b: b_out,
+                        r: r_out.clamp(0.0, 1.0),
+                        g: g_out.clamp(0.0, 1.0),
+                        b: b_out.clamp(0.0, 1.0),
                     });
                 }
             }
