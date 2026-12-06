@@ -22,13 +22,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK & Accept Licenses
-        uses: android-actions/setup-android@v3
-
-      - name: Install Build Tools & Platform
+      - name: Install Android SDK Platform & Accept Licenses
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+          SDK_MGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MGR" --licenses > /dev/null 2>&1 || true
+          "$SDK_MGR" --install "platforms;android-36" "build-tools;36.0.0"
 
       - name: Setup Rust Toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
