@@ -37,9 +37,8 @@ jobs:
         run: cargo install cargo-ndk
 
       - name: Build Rust ISP Core (libisp_core.so)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_ROOT }}
         run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-$(ls -d $ANDROID_HOME/ndk/* | sort -V | tail -n 1)}"
           echo "Using NDK: $ANDROID_NDK_HOME"
           mkdir -p app/src/main/jniLibs/arm64-v8a
           cd isp_core
