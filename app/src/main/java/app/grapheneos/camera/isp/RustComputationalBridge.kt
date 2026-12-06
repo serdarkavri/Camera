@@ -9,6 +9,7 @@ object RustComputationalBridge {
     const val MODE_NIGHT_HDR = 0
     const val MODE_DAY_HDR = 1
     const val MODE_TELEPHOTO_CLARITY = 2
+    const val MODE_SELFIE_NIGHT = 3
 
     @Volatile
     var isNativeReady: Boolean = false
