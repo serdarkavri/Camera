@@ -676,3 +676,67 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ad
     }
 }
 
+// ==================== FAZ 23: ZERO-COPY YUV_420_888 BURST MFNR ====================
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_nightAddYuv420Frame(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    y_buf: JByteBuffer,
+    u_buf: JByteBuffer,
+    v_buf: JByteBuffer,
+    y_row_stride: jint,
+    uv_row_stride: jint,
+    uv_pixel_stride: jint,
+    gyro_stability: jfloat,
+    ev_offset: jfloat,
+) -> jboolean {
+    if handle == 0 || y_row_stride <= 0 || uv_row_stride <= 0 || uv_pixel_stride <= 0 {
+        return JNI_FALSE;
+    }
+    let y_ptr = match env.get_direct_buffer_address(&y_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let y_cap = match env.get_direct_buffer_capacity(&y_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let u_ptr = match env.get_direct_buffer_address(&u_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let u_cap = match env.get_direct_buffer_capacity(&u_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let v_ptr = match env.get_direct_buffer_address(&v_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let v_cap = match env.get_direct_buffer_capacity(&v_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+
+    let session = unsafe { &mut *(handle as *mut NightSession) };
+    let y_slice = unsafe { std::slice::from_raw_parts(y_ptr, y_cap) };
+    let u_slice = unsafe { std::slice::from_raw_parts(u_ptr, u_cap) };
+    let v_slice = unsafe { std::slice::from_raw_parts(v_ptr, v_cap) };
+
+    if session.add_yuv420_frame(
+        y_slice,
+        u_slice,
+        v_slice,
+        y_row_stride as usize,
+        uv_row_stride as usize,
+        uv_pixel_stride as usize,
+        gyro_stability,
+        ev_offset,
+    ) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+

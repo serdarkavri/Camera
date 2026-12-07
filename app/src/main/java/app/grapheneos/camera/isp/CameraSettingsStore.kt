@@ -15,10 +15,10 @@ class CameraSettingsStore(context: Context) {
 
     init {
         // Faz 16 kurulduğunda eski üst üste binen bozuk ayarları tek seferlik kusursuz varsayılanlara geçir
-        if (prefs.getInt("settings_schema_version", 0) < 22) {
+        if (prefs.getInt("settings_schema_version", 0) < 23) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 22)
+                .putInt("settings_schema_version", 23)
                 .apply()
         }
     }
@@ -130,7 +130,7 @@ class CameraSettingsStore(context: Context) {
         set(v) = prefs.edit().putBoolean("video_hdr_10bit", v).apply()
 
     var frontVideoEis: Boolean
-        get() = prefs.getBoolean("front_video_eis", false)
+        get() = prefs.getBoolean("front_video_eis", true)
         set(v) = prefs.edit().putBoolean("front_video_eis", v).apply()
 
 
@@ -166,12 +166,18 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("adaptive_wavelet_denoise", true)
         set(v) = prefs.edit().putBoolean("adaptive_wavelet_denoise", v).apply()
 
+
+    // --- 12. Faz 23 Gerçek 6–8 Kare Sıkıştırmasız YUV Camera2 Burst MFNR ---
+    var trueYuvBurstMfnr: Boolean
+        get() = prefs.getBoolean("true_yuv_burst_mfnr", true)
+        set(v) = prefs.edit().putBoolean("true_yuv_burst_mfnr", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 22)
+            .putInt("settings_schema_version", 23)
             .apply()
     }
 }

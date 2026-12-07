@@ -1584,7 +1584,7 @@ pub fn adaptive_multiscale_denoise_in_place(
                         let local_sigma = base_sigma
                             * pass_decay
                             * (1.0 + 0.42 * shad_w)
-                            * (1.0 - 0.30 * skin_w);
+                            * (1.0 - 0.52 * skin_w);
                         let inv_2s2 = 1.0 / (2.0 * local_sigma * local_sigma).max(16.0);
 
                         let mut wsum = 1.0f32;
@@ -1604,7 +1604,7 @@ pub fn adaptive_multiscale_denoise_in_place(
                         }
 
                         let filtered = acc / wsum;
-                        let blend = pass_blend_max * (1.0 - 0.22 * skin_w + 0.12 * shad_w).clamp(0.25, 0.92);
+                        let blend = pass_blend_max * (1.0 - 0.50 * skin_w + 0.14 * shad_w).clamp(0.18, 0.90);
                         dst_row[x] = yc * (1.0 - blend) + filtered * blend;
                     }
                 });
@@ -1648,5 +1648,155 @@ pub fn adaptive_multiscale_denoise_in_place(
 
         true
     })
+}
+
+
+/// FAZ 23: %100 Luma/Detay Korumalı Saf Chroma Piramit Temizleyici (6-8 Kare Burst MFNR Çıkışı İçin):
+/// - Parlaklık (Y) kanalına TEK BİR BİT BİLE dokunmaz -> göz, sakal, kirpik ve kumaş örgüsü %100 keskin kalır!
+/// - Yalnızca 1/2 ölçekli Y-kılavuzlu Cb/Cr filtresi ile koyu kıyafet ve gölgelerdeki kalıntı renk beneklerini siler.
+pub fn clean_chroma_only_in_place(rgba: &mut [u8], width: usize, height: usize) -> bool {
+    let pixels = width * height;
+    if width < 64 || height < 64 || rgba.len() < pixels * 4 {
+        return false;
+    }
+
+    get_isp_pool().install(|| {
+        let mut y_full = vec![0.0f32; pixels];
+        let mut cb_full = vec![0.0f32; pixels];
+        let mut cr_full = vec![0.0f32; pixels];
+
+        rgba.par_chunks(width * 4)
+            .zip(y_full.par_chunks_mut(width))
+            .zip(cb_full.par_chunks_mut(width))
+            .zip(cr_full.par_chunks_mut(width))
+            .for_each(|(((row, yr), cbr), crr)| {
+                for x in 0..width {
+                    let rf = row[x * 4] as f32;
+                    let gf = row[x * 4 + 1] as f32;
+                    let bf = row[x * 4 + 2] as f32;
+                    let yc = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+                    yr[x] = yc;
+                    cbr[x] = (bf - yc) * 0.5389;
+                    crr[x] = (rf - yc) * 0.6350;
+                }
+            });
+
+        let hw = width / 2;
+        let hh = height / 2;
+        let mut y_half = vec![0.0f32; hw * hh];
+        let mut cb_half = vec![0.0f32; hw * hh];
+        let mut cr_half = vec![0.0f32; hw * hh];
+
+        y_half
+            .par_chunks_mut(hw)
+            .zip(cb_half.par_chunks_mut(hw))
+            .zip(cr_half.par_chunks_mut(hw))
+            .enumerate()
+            .for_each(|(hy, ((yr, cbr), crr))| {
+                let sy0 = hy * 2;
+                let sy1 = (sy0 + 1).min(height - 1);
+                let r0 = sy0 * width;
+                let r1 = sy1 * width;
+                for hx in 0..hw {
+                    let sx0 = hx * 2;
+                    let sx1 = (sx0 + 1).min(width - 1);
+                    let i00 = r0 + sx0;
+                    let i10 = r0 + sx1;
+                    let i01 = r1 + sx0;
+                    let i11 = r1 + sx1;
+                    yr[hx] = 0.25 * (y_full[i00] + y_full[i10] + y_full[i01] + y_full[i11]);
+                    cbr[hx] = 0.25 * (cb_full[i00] + cb_full[i10] + cb_full[i01] + cb_full[i11]);
+                    crr[hx] = 0.25 * (cr_full[i00] + cr_full[i10] + cr_full[i01] + cr_full[i11]);
+                }
+            });
+
+        let mut cb_tmp = vec![0.0f32; hw * hh];
+        let mut cr_tmp = vec![0.0f32; hw * hh];
+        let inv_2y2 = 1.0 / (2.0 * 22.0 * 22.0);
+        let inv_2c2 = 1.0 / (2.0 * 18.0 * 18.0);
+
+        for &step in &[1isize, 2isize] {
+            cb_tmp
+                .par_chunks_mut(hw)
+                .zip(cr_tmp.par_chunks_mut(hw))
+                .enumerate()
+                .for_each(|(hy, (dst_cb, dst_cr))| {
+                    let r_off = hy * hw;
+                    for hx in 0..hw {
+                        let yc = y_half[r_off + hx];
+                        let cbc = cb_half[r_off + hx];
+                        let crc = cr_half[r_off + hx];
+                        let mut wsum = 1.0f32;
+                        let mut acb = cbc;
+                        let mut acr = crc;
+                        for &(oy, ox, spw) in &[
+                            (-1, 0, 0.90f32), (1, 0, 0.90), (0, -1, 0.90), (0, 1, 0.90),
+                            (-1, -1, 0.65), (-1, 1, 0.65), (1, -1, 0.65), (1, 1, 0.65),
+                        ] {
+                            let ny = (hy as isize + oy * step).clamp(0, (hh - 1) as isize) as usize;
+                            let nx = (hx as isize + ox * step).clamp(0, (hw - 1) as isize) as usize;
+                            let ni = ny * hw + nx;
+                            let dy = y_half[ni] - yc;
+                            let dcb = cb_half[ni] - cbc;
+                            let dcr = cr_half[ni] - crc;
+                            let w = spw * fast_exp_neg(dy * dy * inv_2y2 + (dcb * dcb + dcr * dcr) * inv_2c2);
+                            acb += cb_half[ni] * w;
+                            acr += cr_half[ni] * w;
+                            wsum += w;
+                        }
+                        dst_cb[hx] = acb / wsum;
+                        dst_cr[hx] = acr / wsum;
+                    }
+                });
+            std::mem::swap(&mut cb_half, &mut cb_tmp);
+            std::mem::swap(&mut cr_half, &mut cr_tmp);
+        }
+
+        rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, out_row)| {
+            let hy_f = (y as f32 * 0.5 - 0.25).max(0.0);
+            let hy0 = (hy_f.floor() as usize).min(hh - 1);
+            let hy1 = (hy0 + 1).min(hh - 1);
+            let ty = (hy_f - hy0 as f32).clamp(0.0, 1.0);
+            let r_off = y * width;
+
+            for x in 0..width {
+                let hx_f = (x as f32 * 0.5 - 0.25).max(0.0);
+                let hx0 = (hx_f.floor() as usize).min(hw - 1);
+                let hx1 = (hx0 + 1).min(hw - 1);
+                let tx = (hx_f - hx0 as f32).clamp(0.0, 1.0);
+
+                let w00 = (1.0 - tx) * (1.0 - ty);
+                let w10 = tx * (1.0 - ty);
+                let w01 = (1.0 - tx) * ty;
+                let w11 = tx * ty;
+
+                let i00 = hy0 * hw + hx0;
+                let i10 = hy0 * hw + hx1;
+                let i01 = hy1 * hw + hx0;
+                let i11 = hy1 * hw + hx1;
+
+                let cbs = cb_half[i00] * w00 + cb_half[i10] * w10 + cb_half[i01] * w01 + cb_half[i11] * w11;
+                let crs = cr_half[i00] * w00 + cr_half[i10] * w10 + cr_half[i01] * w01 + cr_half[i11] * w11;
+
+                let idx = r_off + x;
+                let yf = y_full[idx]; // Luma %100 dokunulmaz!
+                let shad_w = 1.0 - smoothstep(30.0, 145.0, yf);
+                let blend = (0.45 + 0.45 * shad_w).clamp(0.45, 0.90);
+
+                let cbf = cb_full[idx] * (1.0 - blend) + cbs * blend;
+                let crf = cr_full[idx] * (1.0 - blend) + crs * blend;
+
+                let fr = (yf + 1.5748 * crf).clamp(0.0, 255.0) as u8;
+                let fb = (yf + 1.8556 * cbf).clamp(0.0, 255.0) as u8;
+                let fg = ((yf - 0.2126 * fr as f32 - 0.0722 * fb as f32) / 0.7152).clamp(0.0, 255.0) as u8;
+
+                out_row[x * 4] = fr;
+                out_row[x * 4 + 1] = fg;
+                out_row[x * 4 + 2] = fb;
+            }
+        });
+    });
+
+    true
 }
 

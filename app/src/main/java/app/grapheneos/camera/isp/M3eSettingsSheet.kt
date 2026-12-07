@@ -317,6 +317,12 @@ object M3eSettingsSheet {
         ) { settings.samsungExtensionsEnabled = it }
 
         addToggleRow(
+            title = "6–8 Kare Sıkıştırmasız YUV Burst MFNR (Ön + Arka)",
+            subtitle = "Loş/ters ışık ve Gece'de 250ms'de 6–8 ham YUV karesini birleştirip sıfır detay kaybıyla greni siler",
+            initial = settings.trueYuvBurstMfnr
+        ) { settings.trueYuvBurstMfnr = it }
+
+        addToggleRow(
             title = "Akıllı Multi-Scale Gürültü Yok Edici (Wavelet)",
             subtitle = "Temiz gündüz karesine hiç dokunmaz (0% kayıp); loş/ters ışık kaba grenini renk bozmadan siler",
             initial = settings.adaptiveWaveletDenoise
@@ -466,8 +472,8 @@ object M3eSettingsSheet {
         ) { settings.frontVideoHdr10 = it }
 
         addToggleRow(
-            title = "Ön Kamera Video EIS (Kırpmalı)",
-            subtitle = "Kapalıyken ön kamera tam sensör okur; düşük ışıkta çok daha keskin ve temiz çıkar",
+            title = "Ön Kamera Video Sabitleme + 3DNR (MCTF)",
+            subtitle = "Açıkken Samsung/Qualcomm zamansal 3D gürültü azaltma aktif olur; koyu kıyafet kumlanmasını siler",
             initial = settings.frontVideoEis,
             requiresRebind = true
         ) { settings.frontVideoEis = it }

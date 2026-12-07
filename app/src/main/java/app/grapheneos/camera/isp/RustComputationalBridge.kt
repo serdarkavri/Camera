@@ -141,4 +141,17 @@ object RustComputationalBridge {
         height: Int,
         isFront: Boolean
     ): Boolean
+
+    // Faz 23: Zero-Copy Camera2 YUV_420_888 High-Speed 6/8-Frame Burst MFNR
+    external fun nightAddYuv420Frame(
+        handle: Long,
+        yBuffer: ByteBuffer,
+        uBuffer: ByteBuffer,
+        vBuffer: ByteBuffer,
+        yRowStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+        gyroStability: Float,
+        evOffset: Float
+    ): Boolean
 }

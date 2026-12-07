@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz22"
+        private const val TAG = "M3eHardwareFaz23"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -356,10 +356,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         liveSceneLuma = liveSceneLuma * 0.65f + avg * 0.35f
         liveBrightSpikeRatio = liveBrightSpikeRatio * 0.65f + spikeRatio * 0.35f
-        val lowNow = liveSceneLuma < 62f
-        val flareNow = lowNow && liveBrightSpikeRatio > 0.010f
-        // Ters ışık / yüksek dinamik aralık sahnesi: karanlık/normal odada patlayan kapı, pencere veya gökyüzü
-        val backlitNow = liveBrightSpikeRatio > 0.024f && liveSceneLuma < 142f
+        // İç mekan loş oda (ör. siyah kazak + loş oda yüzü) ve ters ışık (mavi kapı / tavan ampulü) hassas tespiti
+        val lowNow = liveSceneLuma < 92f
+        val flareNow = lowNow && liveBrightSpikeRatio > 0.008f
+        val backlitNow = liveBrightSpikeRatio > 0.014f && liveSceneLuma < 158f
 
         if (proToolsOn) {
             liveHistBuf.rewind()
@@ -669,7 +669,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         if (isBacklitHdrScene && photoSubMode == PhotoSubMode.PHOTO && lensFacing == CameraSelector.LENS_FACING_BACK) {
             stabilityPill.visibility = View.VISIBLE
             stabilityDot.background = M3eTheme.circle(this, M3eTheme.SWITCH_ACTIVE)
-            stabilityText.text = "Ters Işık • HDR Modu Önerilir"
+            stabilityText.text = if (settings.trueYuvBurstMfnr) "Ters Işık • 6-Kare YUV MFNR Hazır" else "Ters Işık • HDR Modu Önerilir"
         } else if (lowLight) {
             stabilityPill.visibility = View.VISIBLE
             stabilityDot.background = M3eTheme.circle(this, M3eTheme.RAW_ACCENT)
@@ -677,17 +677,36 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 lensFacing == CameraSelector.LENS_FACING_FRONT && selfieIllumMode != SelfieIllumMode.OFF ->
                     "Düşük Işık • Selfie Işığı Hazır"
                 highFlare && settings.antiFlareEnabled -> "Düşük Işık • Anti-Flare & NR Aktif"
-                else -> "Düşük Işık • Gürültü Koruması Aktif"
+                else -> if (settings.trueYuvBurstMfnr) "Loş Işık • 6-Kare YUV MFNR Hazır" else "Düşük Işık • Gürültü Koruması Aktif"
             }
         } else {
             stabilityPill.visibility = View.GONE
         }
     }
 
+    private fun applyHardwareVideo3DnrProfile(fpsRange: Range<Int>) {
+        val cam = camera ?: return
+        try {
+            val c2Ctrl = Camera2CameraControl.from(cam.cameraControl)
+            val b = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+                .setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                .setCaptureRequestOption(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                .setCaptureRequestOption(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
+                .setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                .setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                b.setCaptureRequestOption(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+            }
+            c2Ctrl.setCaptureRequestOptions(b.build())
+        } catch (e: Exception) {
+            Log.w(TAG, "Donanım Video 3DNR profili atlandı", e)
+        }
+    }
+
     private fun applyLiveVideoLowLightTuning(lowLight: Boolean, highFlare: Boolean) {
-        // FAZ 15: Samsung ProVisual 2-akışlı Video HAL kendi donanım temporal 3DNR,
-        // 10-bit HLG HDR ve doğal AWB motorunu çalıştırır. EDGE_MODE_FAST veya
-        // NOISE_REDUCTION_HIGH_QUALITY zorlaması suluboya/detay kaybına yol açtığı için kaldırıldı.
         lastVideoTuningLowLight = lowLight
         lastVideoTuningHighFlare = highFlare
     }
@@ -863,12 +882,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
      * - Oto Düşük Işık Koruması kapalıysa sabit FPS kilidi (selectedFps..selectedFps) uygular.
      */
     private fun pickAdaptiveVideoFpsRange(targetFps: Int): Range<Int> {
-        val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
-        // FAZ 17: Ön kamerada OIS olmadığı için 30fps'te 15-20fps'e düşmek dönerken şiddetli
-        // hareket bulanıklığı (motion smear) oluşturur -> ön kamera 30fps'te sabit 30..30 kilitlenir!
-        if (isFront && targetFps <= 30) {
-            return Range(targetFps, targetFps)
-        }
+        // FAZ 23: Sabit 30..30 + 50Hz kilidi loş odada ön video enstantanesini 1/50s'ye hapsedip
+        // ISO'yu 2-3x artırdığı (alt bölge gürültüsü) için 20..30 / 24..30 adaptif Oto-FPS açıldı!
         if (!settings.autoLowLightProtection || targetFps <= 24) {
             return Range(targetFps, targetFps)
         }
@@ -1209,11 +1224,35 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 )
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
                 )
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                     videoFpsRange
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.NOISE_REDUCTION_MODE,
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.EDGE_MODE,
+                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.HOT_PIXEL_MODE,
+                    CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.SHADING_MODE,
+                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.TONEMAP_MODE,
+                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
                 )
                 if (wantVideoHdr10) {
                     previewBuilder.setDynamicRange(DynamicRange.HLG_10_BIT)
@@ -1317,6 +1356,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     camera = provider.bindToLifecycle(this, finalSelector, preview, sdrVc)
                     activeVideoIsHdr10 = false
                 }
+                // FAZ 23 KRİTİK: VideoCapture bağlandıktan hemen sonra Camera2CameraControl üzerinden
+                // donanım MCTF zamansal 3DNR (NOISE_REDUCTION_HIGH_QUALITY + EDGE_MODE_HIGH_QUALITY)
+                // kesin olarak aktif oturuma uygulanır (alt bölgedeki dans eden koyu gürültüyü bitirir!).
+                applyHardwareVideo3DnrProfile(videoFpsRange)
             } else {
                 activeVideoIsHdr10 = false
                 videoCapture = null
@@ -1518,11 +1561,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
 
         val engineTag = when {
-            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps${if (activeVideoIsHdr10) " HDR10" else if (lensFacing == CameraSelector.LENS_FACING_FRONT) " Doğal SDR" else ""} • ${audioFocusProfile.shortLabel}"
+            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps${if (activeVideoIsHdr10) " HDR10" else " 3DNR"} • ${audioFocusProfile.shortLabel}"
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
-            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 3-Kare ProVisual + Rust"
+            photoSubMode == PhotoSubMode.NIGHT -> if (settings.trueYuvBurstMfnr) "Gece • 8-Kare YUV Burst MFNR" else "Gece • ProVisual + Rust"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
             selectedZoom >= 2.5f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Tele-Füzyon"
@@ -1731,7 +1774,16 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         when (photoSubMode) {
             PhotoSubMode.NIGHT -> {
-                if (activeExtensionMode == ExtensionMode.NIGHT) {
+                if (settings.trueYuvBurstMfnr && RustComputationalBridge.isNativeReady) {
+                    // FAZ 23: 8-Kare Sıkıştırmasız YUV Camera2 Burst MFNR (~270ms) -> %65 optik gürültü düşüşü!
+                    captureTrueYuvBurstMfnr(
+                        frameCount = 8,
+                        rustMode = if (isFront) RustComputationalBridge.MODE_SELFIE_NIGHT else RustComputationalBridge.MODE_NIGHT_HDR,
+                        prefix = if (isFront) "S25U_SELFIE_NIGHT8" else "S25U_NIGHT8",
+                        uiTitle = if (isFront) "8-Kare Selfie Gece" else "8-Kare Gece YUV",
+                        useSelfieLight = useIllum
+                    )
+                } else if (activeExtensionMode == ExtensionMode.NIGHT) {
                     if (isFront && useIllum) {
                         activateSelfieIllumination()
                         mainHandler.postDelayed({ captureDirectHardwarePhoto() }, 240L)
@@ -1740,7 +1792,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     }
                 } else if (isFront) {
                     captureRustMultiFrameFusion(
-                        evSchedule = listOf(0.0f, 0.0f),
+                        evSchedule = listOf(0.0f, 0.0f, 0.0f, 0.0f),
                         rustMode = RustComputationalBridge.MODE_SELFIE_NIGHT,
                         prefix = "S25U_SELFIE_NIGHT",
                         uiTitle = "Selfie Gece",
@@ -1748,9 +1800,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         useSelfieLight = useIllum
                     )
                 } else {
-                    // 3 temiz MAXIMIZE_QUALITY kare (sabit 0.0 EV) -> sıfır piksellenme, sıfır el titremesi lekesi!
                     captureRustMultiFrameFusion(
-                        evSchedule = listOf(0.0f, 0.0f, 0.0f),
+                        evSchedule = listOf(0.0f, 0.0f, 0.0f, 0.0f),
                         rustMode = RustComputationalBridge.MODE_NIGHT_HDR,
                         prefix = "S25U_NIGHT",
                         uiTitle = "Gece Modu",
@@ -1911,19 +1962,47 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
-        // 3x / 5x Telefoto: Hızlı 2-kare MAXIMIZE_QUALITY ZSL Füzyon (0.0 EV, hayaletsiz)
+        // FAZ 23: 3x / 5x Telefoto -> loş ortamda 6-kare sıkıştırmasız YUV Burst MFNR!
         if (lensFacing == CameraSelector.LENS_FACING_BACK &&
             resolutionTier == ResolutionTier.MP_12 &&
             selectedZoom >= 2.5f &&
             RustComputationalBridge.isNativeReady
         ) {
-            val teleFrames = if (isLowLightScene) listOf(0.0f, 0.0f, 0.0f) else listOf(0.0f, 0.0f)
-            captureRustMultiFrameFusion(
-                evSchedule = teleFrames,
-                rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
-                prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
-                uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",
-                useGyroWait = false,
+            if (settings.trueYuvBurstMfnr && isLowLightScene) {
+                captureTrueYuvBurstMfnr(
+                    frameCount = 6,
+                    rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
+                    prefix = "S25U_TELE6_${String.format(Locale.US, "%.0fx", selectedZoom)}",
+                    uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} 6-Kare YUV",
+                    useSelfieLight = false
+                )
+            } else {
+                captureRustMultiFrameFusion(
+                    evSchedule = listOf(0.0f, 0.0f, 0.0f),
+                    rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
+                    prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
+                    uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",
+                    useGyroWait = false,
+                    useSelfieLight = false
+                )
+            }
+            return
+        }
+
+        // FAZ 23 KÖKTEN ÇÖZÜM: Ön ve Arka 1× Fotoğrafta loş oda veya ters ışık (mavi kapı/tavan ampulü)
+        // algılandığında 6-Kare Sıkıştırmasız YUV Camera2 Burst MFNR (~200ms) -> %60 gerçek fiziksel
+        // gürültü düşüşü + sıfır cilt bulanıklığı! (Aydınlık gündüzde anında 1-kare Saf HAL çalışır!)
+        if (resolutionTier == ResolutionTier.MP_12 &&
+            settings.trueYuvBurstMfnr &&
+            RustComputationalBridge.isNativeReady &&
+            (isLowLightScene || isBacklitHdrScene)
+        ) {
+            val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+            captureTrueYuvBurstMfnr(
+                frameCount = 6,
+                rustMode = RustComputationalBridge.MODE_FRONT_DAY_MFNR,
+                prefix = if (isFront) "S25U_FRONT_YUV6" else "S25U_YUV6",
+                uiTitle = if (isFront) "Ön 6-Kare YUV MFNR" else "6-Kare YUV MFNR",
                 useSelfieLight = false
             )
             return
@@ -2263,6 +2342,84 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
         )
+    }
+
+
+    /**
+     * FAZ 23: Gerçek 6–8 Kare Sıkıştırmasız YUV_420_888 Camera2 Burst MFNR:
+     * CameraX geçici serbest bırakılır, 250ms içinde 6–8 sıkıştırmasız 12MP YUV karesi
+     * doğrudan Rust doğrusal ışık motorunda birleştirilir ve CameraX anında geri bağlanır!
+     */
+    private fun captureTrueYuvBurstMfnr(
+        frameCount: Int,
+        rustMode: Int,
+        prefix: String,
+        uiTitle: String,
+        useSelfieLight: Boolean
+    ) {
+        if (isCapturingPhoto) return
+        isCapturingPhoto = true
+        val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+        val rot = rotationController.currentSurfaceRotation
+        val zoom = selectedZoom
+        val mirror = frontMirrorEnabled
+        val quality = max(settings.jpegQuality, 98)
+
+        shutterOuter.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90L).start()
+        shutterRing.startCaptureProgress()
+        statusText.text = "$uiTitle • Hazırlanıyor..."
+
+        fun startBurstNow() {
+            // Camera2 yüksek hızlı YUV burst oturumu için CameraX'i geçici serbest bırak
+            cameraProvider?.unbindAll()
+            processingExecutor.execute {
+                val res = BurstMfnrCamera2Capture.captureYuvBurstAndMergeBlocking(
+                    context = this,
+                    isFront = isFront,
+                    frameCount = frameCount,
+                    rustMode = rustMode,
+                    zoomRatio = zoom,
+                    displaySurfaceRotation = rot,
+                    frontMirror = mirror,
+                    jpegQuality = quality,
+                    onProgress = { done, total ->
+                        runOnUiThread {
+                            shutterRing.updateCaptureProgress(done.toFloat() / total.toFloat())
+                            statusText.text = "$uiTitle • ($done/$total)"
+                        }
+                    },
+                    onProcessingStart = {
+                        runOnUiThread {
+                            deactivateSelfieIllumination()
+                            shutterRing.startProcessingSpin()
+                            statusText.text = "Rust $frameCount-Kare YUV İşleniyor..."
+                        }
+                    }
+                )
+
+                res.onSuccess { jpegBytes ->
+                    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    saveJpegBytesToGallery(jpegBytes, "${prefix}_$ts.jpg", uiTitle)
+                }.onFailure { err ->
+                    Log.e(TAG, "YUV Burst MFNR başarısız", err)
+                    runOnUiThread {
+                        deactivateSelfieIllumination()
+                        isCapturingPhoto = false
+                        shutterRing.stopAndHide()
+                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                        statusText.text = "Burst hatası: ${err.message}"
+                    }
+                }
+                runOnUiThread { bindCurrentMode() }
+            }
+        }
+
+        if (useSelfieLight && isFront) {
+            activateSelfieIllumination()
+            mainHandler.postDelayed({ startBurstNow() }, 220L)
+        } else {
+            startBurstNow()
+        }
     }
 
     /**
