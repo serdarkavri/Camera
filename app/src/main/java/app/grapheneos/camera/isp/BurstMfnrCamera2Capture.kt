@@ -12,7 +12,11 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.graphics.Rect
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
+import android.media.ExifInterface
+import java.io.File
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.os.Build
@@ -42,7 +46,7 @@ import kotlin.math.roundToInt
  * - Selfie Işığı aktifken otomatik `-0.20 EV` pozlama koruması ile yüz patlamasını önler.
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2Faz36"
+    private const val TAG = "BurstMfnrCam2Faz37"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -56,9 +60,13 @@ object BurstMfnrCamera2Capture {
         jpegQuality: Int,
         isSelfieLightActive: Boolean = false,
         isLowLight: Boolean = false,
+        focusNormX: Float = 0.5f,
+        focusNormY: Float = 0.48f,
+        hasUserTapFocus: Boolean = false,
         settings: CameraSettingsStore? = null,
         onProgress: (done: Int, total: Int) -> Unit,
-        onProcessingStart: () -> Unit
+        onProcessingStart: () -> Unit,
+        onTelemetry: ((String) -> Unit)? = null
     ): Result<ByteArray> {
         if (!RustComputationalBridge.isNativeReady) {
             return Result.failure(IllegalStateException("Rust ISP hazır değil"))
@@ -86,6 +94,11 @@ object BurstMfnrCamera2Capture {
         var expTimeRange: Range<Long>? = null
         var isoRange: Range<Int>? = null
         var supportsManualAe = false
+        var activeArrayRect: Rect? = null
+        var maxAfRegions = 0
+        var focalLengthMm = 0f
+        var nightNrMode = CaptureRequest.NOISE_REDUCTION_MODE_FAST
+        var nightEdgeMode = CaptureRequest.EDGE_MODE_FAST
         val isNightMode = (rustMode == RustComputationalBridge.MODE_NIGHT_HDR ||
             rustMode == RustComputationalBridge.MODE_SELFIE_NIGHT)
 
@@ -162,6 +175,26 @@ object BurstMfnrCamera2Capture {
 
             aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             aeCompStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()?.coerceAtLeast(0.05f) ?: 0.1f
+
+            activeArrayRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+            focalLengthMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+
+            // FAZ 37: Samsung HAL'in yüksek ISO'da dokuyu Rust'a gelmeden suluboyaya çevirmesini engelle!
+            val availNr = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            nightNrMode = when {
+                availNr?.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) == true ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                availNr?.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) == true ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                else -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+            }
+            val availEdge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+            nightEdgeMode = when {
+                availEdge?.contains(CaptureRequest.EDGE_MODE_OFF) == true ->
+                    CaptureRequest.EDGE_MODE_OFF
+                else -> CaptureRequest.EDGE_MODE_FAST
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val zRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
@@ -255,13 +288,13 @@ object BurstMfnrCamera2Capture {
             prevReaderRef.set(pReader)
             val previewSurface: Surface = pReader.surface
 
-            val totalTarget = frameCount.coerceIn(4, 8)
+            val totalTarget = frameCount.coerceIn(4, 12)
             val framesReceived = AtomicInteger(0)
             val burstDoneLatchRef = AtomicReference(CountDownLatch(1))
             val activeTargetRef = AtomicInteger(totalTarget)
             val manualBracketActive = AtomicBoolean(false)
 
-            val bReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 6)
+            val bReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 8)
             burstReaderRef.set(bReader)
             val burstSurface: Surface = bReader.surface
 
@@ -388,10 +421,45 @@ object BurstMfnrCamera2Capture {
                 (desiredEvBoost / aeCompStep).roundToInt().coerceIn(rLo, rHi)
             }
 
+            val afRegionArray: Array<MeteringRectangle>? = activeArrayRect?.takeIf { maxAfRegions > 0 }?.let { ar ->
+                // Ekran (portre) dokunma koordinatını sensör dizisine eşle; dokunulmadıysa merkeze (%32 kutu) odaklan!
+                val sxNorm = if (hasUserTapFocus) {
+                    when (sensorOrientation) {
+                        90 -> focusNormY
+                        270 -> 1.0f - focusNormY
+                        180 -> 1.0f - focusNormX
+                        else -> focusNormX
+                    }
+                } else {
+                    0.5f
+                }
+                val syNorm = if (hasUserTapFocus) {
+                    when (sensorOrientation) {
+                        90 -> 1.0f - focusNormX
+                        270 -> focusNormX
+                        180 -> 1.0f - focusNormY
+                        else -> focusNormY
+                    }
+                } else {
+                    0.5f
+                }
+                val boxFrac = if (hasUserTapFocus) 0.18f else 0.28f
+                val halfW = (ar.width() * boxFrac * 0.5f).roundToInt().coerceAtLeast(32)
+                val halfH = (ar.height() * boxFrac * 0.5f).roundToInt().coerceAtLeast(32)
+                val cx = (ar.left + ar.width() * sxNorm.coerceIn(0.15f, 0.85f)).roundToInt()
+                val cy = (ar.top + ar.height() * syNorm.coerceIn(0.15f, 0.85f)).roundToInt()
+                val l = (cx - halfW).coerceIn(ar.left, ar.right - 2)
+                val t = (cy - halfH).coerceIn(ar.top, ar.bottom - 2)
+                val r = (cx + halfW).coerceIn(l + 1, ar.right)
+                val b = (cy + halfH).coerceIn(t + 1, ar.bottom)
+                arrayOf(MeteringRectangle(l, t, r - l, b - t, MeteringRectangle.METERING_WEIGHT_MAX - 1))
+            }
+
             fun applyCommon3A(req: CaptureRequest.Builder) {
                 if (bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
                     req.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFaceMode)
                 }
+                afRegionArray?.let { req.set(CaptureRequest.CONTROL_AF_REGIONS, it) }
                 if (!isFront && supportsFaceScene && bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
                     req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
                     req.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY)
@@ -452,10 +520,11 @@ object BurstMfnrCamera2Capture {
                             } catch (_: Exception) {}
                         }
 
+                        // FAZ 37: AF tetiği sonrası gerçek donanım FOCUSED_LOCKED beklenir (erken/yanlış odak kilidi biter!)
                         val afLocked = !supportsAf || (
                             af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                            af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
-                            (n >= 14 && af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
+                            (n >= 12 && af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED) ||
+                            (n >= 16 && af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
                         )
                         val aeReady = (ae == null ||
                             ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
@@ -464,10 +533,10 @@ object BurstMfnrCamera2Capture {
                             awb == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
                             awb == CaptureResult.CONTROL_AWB_STATE_LOCKED)
 
-                        val minWarmup = if (isSelfieLightActive) 9 else 6
+                        val minWarmup = if (isSelfieLightActive) 9 else 7
                         if (n >= minWarmup && afLocked && aeReady && awbReady) {
                             convergeLatch.countDown()
-                        } else if (n >= 24) {
+                        } else if (n >= 26) {
                             convergeLatch.countDown()
                         }
                     }
@@ -484,9 +553,9 @@ object BurstMfnrCamera2Capture {
                 applyCommon3A(this)
                 set(CaptureRequest.CONTROL_AE_LOCK, true)
                 set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                // FAZ 34: Çift gürültü bastırmayı (Double-NR) önlemek için 8-kare burst'te NR_FAST + EDGE_FAST
-                set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
-                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                // FAZ 37: Samsung HAL suluboya NR'sini engelle -> MINIMAL/OFF + EDGE_OFF
+                set(CaptureRequest.NOISE_REDUCTION_MODE, if (isNightMode) nightNrMode else CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                set(CaptureRequest.EDGE_MODE, if (isNightMode) nightEdgeMode else CaptureRequest.EDGE_MODE_FAST)
                 set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
                 set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
                 set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
@@ -518,8 +587,23 @@ object BurstMfnrCamera2Capture {
                 eRange != null &&
                 iRange != null)
 
+            val actualExpNsRef = AtomicLong(0L)
+            val actualIsoRef = AtomicInteger(0)
             val burstFailCount = AtomicInteger(0)
             val burstCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    if (actualExpNsRef.get() == 0L) {
+                        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) actualExpNsRef.compareAndSet(0L, it) }
+                    }
+                    if (actualIsoRef.get() == 0) {
+                        result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) actualIsoRef.compareAndSet(0, it) }
+                    }
+                }
+
                 override fun onCaptureFailed(
                     s: CameraCaptureSession,
                     request: CaptureRequest,
@@ -529,6 +613,13 @@ object BurstMfnrCamera2Capture {
                     Log.w(TAG, "Burst kare hatası #$f: reason=${failure.reason}")
                 }
             }
+
+            val nrTag = when (nightNrMode) {
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL -> "MIN"
+                CaptureRequest.NOISE_REDUCTION_MODE_OFF -> "OFF"
+                else -> "FAST"
+            }
+            val edgeTag = if (nightEdgeMode == CaptureRequest.EDGE_MODE_OFF) "OFF" else "FAST"
 
             if (useNightLongExposure && eRange != null && iRange != null) {
                 manualBracketActive.set(true)
@@ -554,38 +645,34 @@ object BurstMfnrCamera2Capture {
                 val rawBaseIso = lastIsoRef.get().takeIf { it > 0 } ?: 800
                 val baseExp = safeClampLong(rawBaseExp, eLo, eHi)
                 val baseIso = safeClampInt(rawBaseIso, iLo, iHi)
-                val lockedFocusDist = lastFocusDistRef.get()
 
-                // FAZ 36: 3-Kademeli Akıllı Gece Pozlaması (Aydınlık/Normal ofiste elde hareket bulanıklığı ve monitör patlaması %0!)
+                // FAZ 37: Elde Hareket Bulanıklığı SIFIR!
+                // - Normal ve loş odada pozlama KESİNLİKLE <= 33ms ile sınırlanır; ışık 10-12 kareyle toplanır!
+                // - Yalnızca gerçek zifiri karanlıkta (baseIso >= 2000 && evProxy >= 550) en fazla 50ms açılır.
                 val evProxy = (baseExp / 1_000_000.0) * (baseIso / 100.0)
-                val isPitchDark = isLowLight || baseIso >= 1400 || evProxy >= 420.0
-                val isDimIndoor = !isPitchDark && (baseIso >= 650 || evProxy >= 140.0)
+                val isPitchDark = (baseIso >= 2000 && evProxy >= 550.0) || (isLowLight && baseIso >= 2400)
 
-                val maxNightIso = safeClampInt(if (isFront) 2600 else 4200, iLo, iHi)
-                val desiredLongExp = when {
-                    isPitchDark -> safeClampLong((baseExp * 3.0).toLong(), 85_000_000L, 135_000_000L)
-                    isDimIndoor -> safeClampLong((baseExp * 1.5).toLong(), 33_000_000L, 60_000_000L)
-                    else -> safeClampLong(baseExp, 8_000_000L, 33_000_000L) // Normal/aydınlık oda: keskin hızlı enstantane!
+                val maxNightIso = safeClampInt(if (isFront) 2400 else 3200, iLo, iHi)
+                val desiredLongExp = if (isPitchDark) {
+                    safeClampLong((baseExp * 1.5).toLong(), 33_333_333L, 50_000_000L)
+                } else {
+                    safeClampLong(baseExp, 8_000_000L, 33_333_333L)
                 }
                 val targetLongExp = safeClampLong(desiredLongExp, eLo, eHi)
 
-                val desiredLongIso = when {
-                    isPitchDark -> (baseIso * 1.60f).roundToInt()
-                    isDimIndoor -> (baseIso * 1.15f).roundToInt()
-                    else -> baseIso
+                val desiredLongIso = if (isPitchDark) {
+                    (baseIso * 1.25f).roundToInt()
+                } else {
+                    baseIso
                 }
                 val targetLongIso = safeClampInt(desiredLongIso, minOf(baseIso, maxNightIso), maxNightIso)
 
-                // 2 Kısa Pozlamalı Monitör/Pencere/Lamba Parlama Koruma Karesi (gerçek -2.0 EV)
-                val desiredShortExp = when {
-                    isPitchDark -> safeClampLong((baseExp * 0.32).toLong(), 8_000_000L, 24_000_000L)
-                    isDimIndoor -> safeClampLong((baseExp * 0.28).toLong(), 4_000_000L, 14_000_000L)
-                    else -> safeClampLong((baseExp * 0.25).toLong(), 2_000_000L, 8_000_000L)
-                }
+                // 2 Kısa Pozlamalı Pencere/Monitör/Lamba Parlama Koruma Karesi
+                val desiredShortExp = safeClampLong((targetLongExp * 0.25).toLong(), 2_000_000L, 12_000_000L)
                 val targetShortExp = safeClampLong(desiredShortExp, eLo, eHi)
-                val targetShortIso = safeClampInt((baseIso * 0.75f).roundToInt(), iLo, iHi)
+                val targetShortIso = safeClampInt((targetLongIso * 0.70f).roundToInt(), iLo, iHi)
 
-                // FAZ 32: Temiz Manuel 3A — CONTROL_MODE_AUTO + SCENE_MODE_DISABLED (FACE_PRIORITY ile çakışmaz!)
+                // FAZ 37: NR_MINIMAL/OFF + EDGE_OFF + Gerçek PDAF Kilidi (CONTROL_AF_MODE_OFF / LENS_FOCUS_DISTANCE KALDIRILDI!)
                 fun buildNightBracketReq(expNs: Long, isoVal: Int): CaptureRequest {
                     return device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(burstSurface)
@@ -596,21 +683,18 @@ object BurstMfnrCamera2Capture {
                         set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
                         set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                        if (supportsAf && lockedFocusDist != null && lockedFocusDist > 0f) {
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                            set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDist)
-                        } else {
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                        }
+                        // Isınmada kilitlenen donanım PDAF VCM konumunu kaydırmadan koru (yaklaşık diyoptri kayması SIFIR!)
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                        afRegionArray?.let { set(CaptureRequest.CONTROL_AF_REGIONS, it) }
                         if (supportsOis) {
                             set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                         }
                         if (!isFront && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
                         }
-                        // FAZ 34: Çift gürültü bastırmayı (Double-NR) önlemek için 8-kare burst'te NR_FAST + EDGE_FAST
-                        set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
-                        set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                        set(CaptureRequest.NOISE_REDUCTION_MODE, nightNrMode)
+                        set(CaptureRequest.EDGE_MODE, nightEdgeMode)
                         set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
                         set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
                         set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
@@ -625,12 +709,12 @@ object BurstMfnrCamera2Capture {
                 val shortReq = buildNightBracketReq(targetShortExp, targetShortIso)
                 val shortCount = if (totalTarget >= 6) 2 else 1
                 val longCount = (totalTarget - shortCount).coerceAtLeast(2)
-                Log.i(TAG, "Night Sight Bracket: ${longCount}x (${targetLongExp / 1_000_000L}ms ISO $targetLongIso) + ${shortCount}x (${targetShortExp / 1_000_000L}ms ISO $targetShortIso)")
+                Log.i(TAG, "Night Sight Bracket: ${longCount}x (${targetLongExp / 1_000_000L}ms ISO $targetLongIso, NR:$nrTag EDGE:$edgeTag, base=${baseExp / 1_000_000L}ms ISO $baseIso) + ${shortCount}x (${targetShortExp / 1_000_000L}ms ISO $targetShortIso)")
                 val manualList = List(longCount) { longReq } + List(shortCount) { shortReq }
 
                 try {
                     session.captureBurst(manualList, burstCallback, handler)
-                    burstDoneLatchRef.get().await(8500, TimeUnit.MILLISECONDS)
+                    burstDoneLatchRef.get().await(9500, TimeUnit.MILLISECONDS)
                 } catch (manualErr: Exception) {
                     Log.w(TAG, "Manuel Night Sight burst reddedildi, Auto-AE +2EV yedeğe geçiliyor", manualErr)
                 }
@@ -706,9 +790,53 @@ object BurstMfnrCamera2Capture {
             val baos = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(95, 99), baos)
             bmp.recycle()
+            var finalJpeg = baos.toByteArray()
 
-            Log.i(TAG, "12MP Still-Demosaic YUV Burst MFNR tamamlandı: $got kare (${size.width}x${size.height}), front=$isFront, light=$isSelfieLightActive")
-            return Result.success(baos.toByteArray())
+            val repExpNs = actualExpNsRef.get().takeIf { it > 0L } ?: lastExpNsRef.get().takeIf { it > 0L } ?: 33_000_000L
+            val repIso = actualIsoRef.get().takeIf { it > 0 } ?: lastIsoRef.get().takeIf { it > 0 } ?: 800
+            val repExpMs = (repExpNs / 1_000_000.0)
+            val telemetryStr = String.format(
+                java.util.Locale.US,
+                "%dx %.0fms ISO%d NR:%s",
+                got,
+                repExpMs,
+                repIso,
+                nrTag
+            )
+            onTelemetry?.invoke(telemetryStr)
+
+            // FAZ 37: Gerçek EXIF (Pozlama, ISO, Odak Uzaklığı, Bracket Telemetrisi) JPEG dosyasına gömülür!
+            val tmpExifFile = File(context.cacheDir, "burst_exif_${System.currentTimeMillis()}.jpg")
+            try {
+                tmpExifFile.writeBytes(finalJpeg)
+                val exif = ExifInterface(tmpExifFile.absolutePath)
+                exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+                exif.setAttribute(
+                    ExifInterface.TAG_EXPOSURE_TIME,
+                    String.format(java.util.Locale.US, "%.6f", repExpNs / 1_000_000_000.0)
+                )
+                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, repIso.toString())
+                @Suppress("DEPRECATION")
+                exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, repIso.toString())
+                if (focalLengthMm > 0f) {
+                    val f100 = (focalLengthMm * 100f).roundToInt()
+                    exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$f100/100")
+                }
+                exif.setAttribute(
+                    ExifInterface.TAG_IMAGE_DESCRIPTION,
+                    "RustISP Faz37 NightSight | $telemetryStr EDGE:$edgeTag"
+                )
+                exif.saveAttributes()
+                finalJpeg = tmpExifFile.readBytes()
+            } catch (exifErr: Exception) {
+                Log.w(TAG, "EXIF yazma atlandı", exifErr)
+            } finally {
+                try { tmpExifFile.delete() } catch (_: Exception) {}
+            }
+
+            Log.i(TAG, "12MP Still-Demosaic YUV Burst MFNR tamamlandı: $telemetryStr (${size.width}x${size.height}), front=$isFront")
+            return Result.success(finalJpeg)
         } catch (e: Exception) {
             Log.e(TAG, "12MP Still-Demosaic Burst MFNR hatası", e)
             return Result.failure(e)

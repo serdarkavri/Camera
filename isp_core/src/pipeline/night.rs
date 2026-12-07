@@ -206,7 +206,7 @@ impl NightSession {
         Self {
             width,
             height,
-            frames: Vec::with_capacity(10),
+            frames: Vec::with_capacity(12),
         }
     }
 
@@ -532,9 +532,10 @@ impl NightSession {
         (best_dx * 4, best_dy * 4)
     }
 
-    /// Faz 16 Düzenlileştirilmiş (Regularized) Karo Hizalama:
-    /// - Küresel kaymadan maksimum ±3 piksel sapmaya izin verir + güçlü L1 cezası uygular.
-    /// - Düz duvar, boyun ve yaka üzerinde rastgele karo kaymasını ve hayalet lekesini %100 önler!
+    /// FAZ 37: Hassas Algısal sRGB ±4px + Parabolik Alt-Piksel Karo Hizalama:
+    /// - Önceki lineer-SAD + 0.0085 ceza hatasını giderir (düşük kontrastlı karo/mantar panoda
+    ///   4px nicemlenmiş global kaymaya kilitlenip 1-2px hizalama bulanıklığı oluşturmasını bitirir!).
+    /// - ±4px tam piksel araması + X/Y parabolik alt-piksel (±0.45px) hassasiyetle Catmull-Rom'u besler.
     fn estimate_tile_grid(
         ref_f: &NightFrame,
         cur_f: &NightFrame,
@@ -547,8 +548,8 @@ impl NightSession {
     ) -> (usize, usize, Vec<(f32, f32)>) {
         let cols = (width + tile_size - 1) / tile_size;
         let rows = (height + tile_size - 1) / tile_size;
-        let mut raw_shifts = vec![(global_dx, global_dy); cols * rows];
-        let s2l = srgb_to_linear_lut();
+        let mut raw_shifts = vec![(global_dx as f32, global_dy as f32); cols * rows];
+        let srgb_gain = empirical_gain.powf(1.0 / 2.2).clamp(0.45, 2.20);
 
         raw_shifts
             .par_chunks_mut(cols)
@@ -560,69 +561,106 @@ impl NightSession {
                     let x_start = tx * tile_size;
                     let x_end = (x_start + tile_size).min(width);
 
-                    let mut best_dx = global_dx;
-                    let mut best_dy = global_dy;
-                    let mut best_cost = f32::MAX;
-
-                    // 2-aşamalı hızlı kaba-ince ±3 px arama (8-kare burst'te 2.7x daha hızlı!)
-                    let mut eval_shift = |ox: i32, oy: i32, best_c: &mut f32, bdx: &mut i32, bdy: &mut i32| {
-                        let cdx = global_dx + ox;
-                        let cdy = global_dy + oy;
+                    let compute_sad = |cdx: i32, cdy: i32| -> Option<f32> {
                         let mut sad = 0.0f32;
                         let mut samples = 0u32;
-                        let mut y = y_start + 4;
-                        while y + 4 < y_end {
+                        let mut y = y_start + 3;
+                        while y + 3 < y_end {
                             let cy = y as i32 + cdy;
                             if cy >= 0 && (cy as usize) < height {
                                 let r_off = y * width * 3;
                                 let c_off = (cy as usize) * width * 3;
-                                let mut x = x_start + 4;
-                                while x + 4 < x_end {
+                                let mut x = x_start + 3;
+                                while x + 3 < x_end {
                                     let cx = x as i32 + cdx;
                                     if cx >= 0 && (cx as usize) < width {
                                         let ri = r_off + x * 3;
                                         let ci = c_off + (cx as usize) * 3;
-                                        let rg = s2l[ref_f.rgb[ri + 1] as usize];
-                                        let cg = (s2l[cur_f.rgb[ci + 1] as usize] * empirical_gain).min(1.0);
+                                        let rg = ref_f.rgb[ri + 1] as f32;
+                                        let cg = (cur_f.rgb[ci + 1] as f32 * srgb_gain).min(255.0);
                                         sad += (rg - cg).abs();
                                         samples += 1;
                                     }
-                                    x += 4;
+                                    x += 3;
                                 }
                             }
-                            y += 4;
+                            y += 3;
                         }
                         if samples > 16 {
-                            let reg = (ox.abs() + oy.abs()) as f32 * 0.0085;
-                            let cost = (sad / samples as f32) + reg;
-                            if cost < *best_c {
-                                *best_c = cost;
-                                *bdx = cdx;
-                                *bdy = cdy;
-                            }
+                            Some(sad / samples as f32)
+                        } else {
+                            None
                         }
                     };
 
-                    for &oy in &[-2i32, 0, 2] {
-                        for &ox in &[-2i32, 0, 2] {
-                            eval_shift(ox, oy, &mut best_cost, &mut best_dx, &mut best_dy);
-                        }
-                    }
-                    let c_ox = best_dx - global_dx;
-                    let c_oy = best_dy - global_dy;
-                    for dy_f in -1i32..=1i32 {
-                        for dx_f in -1i32..=1i32 {
-                            let ox = (c_ox + dx_f).clamp(-3, 3);
-                            let oy = (c_oy + dy_f).clamp(-3, 3);
-                            eval_shift(ox, oy, &mut best_cost, &mut best_dx, &mut best_dy);
+                    let mut best_ox = 0i32;
+                    let mut best_oy = 0i32;
+                    let mut best_cost = f32::MAX;
+
+                    // 1) Kaba ±4 px tarama (estimate_global_shift 4px adımlı olduğu için ±4 şart!)
+                    for &oy in &[-4i32, -2, 0, 2, 4] {
+                        for &ox in &[-4i32, -2, 0, 2, 4] {
+                            if let Some(s) = compute_sad(global_dx + ox, global_dy + oy) {
+                                let cost = s + (ox.abs() + oy.abs()) as f32 * 0.22;
+                                if cost < best_cost {
+                                    best_cost = cost;
+                                    best_ox = ox;
+                                    best_oy = oy;
+                                }
+                            }
                         }
                     }
 
-                    row_shifts[tx] = (best_dx, best_dy);
+                    // 2) İnce ±1 px tarama
+                    let c_ox = best_ox;
+                    let c_oy = best_oy;
+                    for dy_f in -1i32..=1i32 {
+                        for dx_f in -1i32..=1i32 {
+                            let ox = (c_ox + dx_f).clamp(-4, 4);
+                            let oy = (c_oy + dy_f).clamp(-4, 4);
+                            if let Some(s) = compute_sad(global_dx + ox, global_dy + oy) {
+                                let cost = s + (ox.abs() + oy.abs()) as f32 * 0.22;
+                                if cost < best_cost {
+                                    best_cost = cost;
+                                    best_ox = ox;
+                                    best_oy = oy;
+                                }
+                            }
+                        }
+                    }
+
+                    // 3) 1B Parabolik alt-piksel tepe düzeltmesi (Catmull-Rom için 0.1px hassasiyet)
+                    let bdx = global_dx + best_ox;
+                    let bdy = global_dy + best_oy;
+                    let c0 = compute_sad(bdx, bdy).unwrap_or(0.0);
+                    let sub_x = match (compute_sad(bdx - 1, bdy), compute_sad(bdx + 1, bdy)) {
+                        (Some(cm), Some(cp)) => {
+                            let denom = cm - 2.0 * c0 + cp;
+                            if denom > 0.25 {
+                                (0.5 * (cm - cp) / denom).clamp(-0.45, 0.45)
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    let sub_y = match (compute_sad(bdx, bdy - 1), compute_sad(bdx, bdy + 1)) {
+                        (Some(cm), Some(cp)) => {
+                            let denom = cm - 2.0 * c0 + cp;
+                            if denom > 0.25 {
+                                (0.5 * (cm - cp) / denom).clamp(-0.45, 0.45)
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+
+                    row_shifts[tx] = (bdx as f32 + sub_x, bdy as f32 + sub_y);
                 }
             });
 
-        // 3x3 uzamsal kayma yumuşatma -> komşu karolar arasında ani yırtılma ve yaka lekesi ASLA oluşmaz!
+        // Hafif 3x3 uzamsal yumuşatma (merkez 8x baskın -> keskin karo kayması bozulmaz, dikiş oluşmaz)
         let mut smooth_shifts = vec![(global_dx as f32, global_dy as f32); cols * rows];
         for ty in 0..rows {
             for tx in 0..cols {
@@ -633,10 +671,10 @@ impl NightSession {
                     let ny = (ty as isize + oy).clamp(0, (rows - 1) as isize) as usize;
                     for ox in -1isize..=1isize {
                         let nx = (tx as isize + ox).clamp(0, (cols - 1) as isize) as usize;
-                        let w_k = if ox == 0 && oy == 0 { 4.0 } else { 1.0 };
+                        let w_k = if ox == 0 && oy == 0 { 8.0 } else { 1.0 };
                         let (dx, dy) = raw_shifts[ny * cols + nx];
-                        sx += dx as f32 * w_k;
-                        sy += dy as f32 * w_k;
+                        sx += dx * w_k;
+                        sy += dy * w_k;
                         sw += w_k;
                     }
                 }
@@ -963,13 +1001,15 @@ impl NightSession {
             } else {
                 0.0
             };
-            let scene_darkness = ((0.085 - (p50_lin - dark_haze_floor).max(0.0)) / 0.085).clamp(0.0, 1.0);
+            // FAZ 37: Normal/loş odada (p50_lin >= 0.055) shadow_lift = 0.0 (lekeli/suluboya gölge büyütmesi SIFIR!);
+            // yalnızca gerçek karanlıkta (p50_lin < 0.055) kontrollü max 1.60x gölge açma!
+            let scene_darkness = ((0.055 - (p50_lin - dark_haze_floor).max(0.0)) / 0.055).clamp(0.0, 1.0);
 
             let is_clean_yuv_burst = self.frames.len() >= 5;
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
                 match mode {
-                    0 => (3.80 * scene_darkness, 0.70f32, 0.000f32, 0.0005f32, 0.20f32), // Night Sight Arka (Aydınlıkta 1.0x derin siyah, zifiri karanlıkta 4.8x)
-                    3 => (2.60 * scene_darkness, 0.72f32, 0.000f32, 0.0006f32, 0.15f32), // Night Sight Selfie
+                    0 => (1.60 * scene_darkness, 0.72f32, 0.000f32, 0.0006f32, 0.18f32), // Night Sight Arka (Loş odada 0.0 lift, zifiri karanlıkta max 2.6x)
+                    3 => (1.20 * scene_darkness, 0.74f32, 0.000f32, 0.0007f32, 0.14f32), // Night Sight Selfie
                     4 => (0.00f32, 0.88f32, 0.000f32, 0.0030f32, 0.08f32),
                     _ => (0.06f32, 0.82f32, 0.000f32, 0.0030f32, 0.12f32),
                 }

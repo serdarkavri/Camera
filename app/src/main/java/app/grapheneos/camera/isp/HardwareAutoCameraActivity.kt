@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz36"
+        private const val TAG = "M3eHardwareFaz37"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1593,7 +1593,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
-            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Night Sight HDR+"
+            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 10-Kare NR:MIN Night Sight"
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
@@ -1816,12 +1816,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         captureDirectHardwarePhoto()
                     }
                 } else if (RustComputationalBridge.isNativeReady) {
-                    // Yardımcı lenslerde (.6x / 3x / 5x) 8-Kare Night Sight YUV Burst motoru!
+                    // FAZ 37: Kısa enstantane (<=33ms) + 10–12 Kare NR_MINIMAL Night Sight YUV Burst!
+                    val nightFrames = if (isLowLightScene) 12 else 10
                     captureTrueYuvBurstMfnr(
-                        frameCount = 8,
+                        frameCount = nightFrames,
                         rustMode = if (isFront) RustComputationalBridge.MODE_SELFIE_NIGHT else RustComputationalBridge.MODE_NIGHT_HDR,
-                        prefix = if (isFront) "S25U_SELFIE_NIGHT8" else "S25U_NIGHT8",
-                        uiTitle = if (isFront) "Night Sight Selfie" else "Night Sight 8-Kare",
+                        prefix = if (isFront) "S25U_SELFIE_NIGHT${nightFrames}" else "S25U_NIGHT${nightFrames}",
+                        uiTitle = if (isFront) "Night Sight Selfie" else "Night Sight ${nightFrames}-Kare",
                         useSelfieLight = useIllum
                     )
                 } else if (isFront) {
@@ -2475,6 +2476,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             cameraProvider?.unbindAll()
             mainHandler.postDelayed({
                 processingExecutor.execute {
+                    val telemetryRef = java.util.concurrent.atomic.AtomicReference(uiTitle)
                     val res = BurstMfnrCamera2Capture.captureYuvBurstAndMergeBlocking(
                         context = this,
                         isFront = isFront,
@@ -2486,6 +2488,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         jpegQuality = quality,
                         isSelfieLightActive = (useSelfieLight && isFront),
                         isLowLight = isLowLightScene,
+                        focusNormX = lastFocusNormX,
+                        focusNormY = lastFocusNormY,
+                        hasUserTapFocus = hasUserTapFocus,
                         settings = settings,
                         onProgress = { done, total ->
                             runOnUiThread {
@@ -2499,12 +2504,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 shutterRing.startProcessingSpin()
                                 statusText.text = "Rust $frameCount-Kare YUV İşleniyor..."
                             }
-                        }
+                        },
+                        onTelemetry = { info -> telemetryRef.set(info) }
                     )
 
                     res.onSuccess { jpegBytes ->
                         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                        saveJpegBytesToGallery(jpegBytes, "${prefix}_$ts.jpg", uiTitle)
+                        saveJpegBytesToGallery(jpegBytes, "${prefix}_$ts.jpg", telemetryRef.get())
                         runOnUiThread { bindCurrentMode() }
                     }.onFailure { err ->
                         Log.e(TAG, "YUV Burst MFNR başarısız", err)
