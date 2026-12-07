@@ -162,4 +162,21 @@ object RustComputationalBridge {
         height: Int,
         isFront: Boolean
     ): Boolean
+
+    // Faz 34: Background Pro Master & Gemini AI ISP Director (2-Scale PSF Deconvolution + Color Balance)
+    external fun enhanceProMasterInPlace(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        isFront: Boolean,
+        wbR: Float,
+        wbG: Float,
+        wbB: Float,
+        deconvStrength: Float,
+        microClarity: Float,
+        shadowLift: Float,
+        highlightRolloff: Float,
+        highlightDesat: Float,
+        chromaClean: Float
+    ): Boolean
 }

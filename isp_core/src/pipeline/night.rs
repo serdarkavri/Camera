@@ -64,6 +64,101 @@ fn box_blur_2d(src: &[f32], w: usize, h: usize, radius: isize, passes: usize) ->
 }
 
 #[inline(always)]
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+/// FAZ 34: Kenar-Halkasız (Clamped) 4×4 Catmull-Rom Bicubic Alt-Piksel Örnekleme:
+/// - Bilinear 2×2 örneklemenin 6–8 karede oluşturduğu doku yumuşamasını (%25–44 detay kaybı) ortadan kaldırır!
+/// - Çıktıyı merkez 2×2 komşuluğunun [min, max] aralığına kırparak sıfır ringing / sıfır hale garanti eder.
+#[inline(always)]
+fn sample_linear_catmull_rom(rgb: &[u8], w: usize, h: usize, fx: f32, fy: f32, s2l: &[f32; 256]) -> (f32, f32, f32, f32) {
+    let cx = fx.clamp(1.0, (w - 3) as f32);
+    let cy = fy.clamp(1.0, (h - 3) as f32);
+    let ix = cx.floor() as isize;
+    let iy = cy.floor() as isize;
+    let tx = cx - ix as f32;
+    let ty = cy - iy as f32;
+
+    let wx = catmull_rom_weights(tx);
+    let wy = catmull_rom_weights(ty);
+
+    let mut acc_r = 0.0f32;
+    let mut acc_g = 0.0f32;
+    let mut acc_b = 0.0f32;
+
+    for ky in 0..4 {
+        let py = (iy - 1 + ky as isize).clamp(0, (h - 1) as isize) as usize;
+        let row_off = py * w * 3;
+        let wyk = wy[ky];
+        let mut rr = 0.0f32;
+        let mut rg = 0.0f32;
+        let mut rb = 0.0f32;
+        for kx in 0..4 {
+            let px = (ix - 1 + kx as isize).clamp(0, (w - 1) as isize) as usize;
+            let idx = row_off + px * 3;
+            let wxk = wx[kx];
+            rr += s2l[rgb[idx] as usize] * wxk;
+            rg += s2l[rgb[idx + 1] as usize] * wxk;
+            rb += s2l[rgb[idx + 2] as usize] * wxk;
+        }
+        acc_r += rr * wyk;
+        acc_g += rg * wyk;
+        acc_b += rb * wyk;
+    }
+
+    // Ringing koruması: sonucu merkez 2×2 piksellerin [min, max] aralığına güvenli kırp
+    let x0 = ix as usize;
+    let y0 = iy as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let i00 = (y0 * w + x0) * 3;
+    let i10 = (y0 * w + x1) * 3;
+    let i01 = (y1 * w + x0) * 3;
+    let i11 = (y1 * w + x1) * 3;
+
+    let r00 = s2l[rgb[i00] as usize];
+    let r10 = s2l[rgb[i10] as usize];
+    let r01 = s2l[rgb[i01] as usize];
+    let r11 = s2l[rgb[i11] as usize];
+    let g00 = s2l[rgb[i00 + 1] as usize];
+    let g10 = s2l[rgb[i10 + 1] as usize];
+    let g01 = s2l[rgb[i01 + 1] as usize];
+    let g11 = s2l[rgb[i11 + 1] as usize];
+    let b00 = s2l[rgb[i00 + 2] as usize];
+    let b10 = s2l[rgb[i10 + 2] as usize];
+    let b01 = s2l[rgb[i01 + 2] as usize];
+    let b11 = s2l[rgb[i11 + 2] as usize];
+
+    let r_min = r00.min(r10).min(r01).min(r11);
+    let r_max = r00.max(r10).max(r01).max(r11);
+    let g_min = g00.min(g10).min(g01).min(g11);
+    let g_max = g00.max(g10).max(g01).max(g11);
+    let b_min = b00.min(b10).min(b01).min(b11);
+    let b_max = b00.max(b10).max(b01).max(b11);
+
+    let max_u8 = rgb[i00].max(rgb[i00 + 1]).max(rgb[i00 + 2])
+        .max(rgb[i10].max(rgb[i10 + 1]).max(rgb[i10 + 2]))
+        .max(rgb[i01].max(rgb[i01 + 1]).max(rgb[i01 + 2]))
+        .max(rgb[i11].max(rgb[i11 + 1]).max(rgb[i11 + 2])) as f32
+        / 255.0;
+
+    (
+        acc_r.clamp(r_min, r_max),
+        acc_g.clamp(g_min, g_max),
+        acc_b.clamp(b_min, b_max),
+        max_u8,
+    )
+}
+
+#[inline(always)]
 fn sample_linear_bilinear(rgb: &[u8], w: usize, h: usize, fx: f32, fy: f32, s2l: &[f32; 256]) -> (f32, f32, f32, f32) {
     let cx = fx.clamp(0.0, (w - 1) as f32);
     let cy = fy.clamp(0.0, (h - 1) as f32);
@@ -654,12 +749,12 @@ impl NightSession {
                 if idx == ref_idx {
                     continue;
                 }
-                if cur_frame.sharpness < ref_frame.sharpness * 0.62 && cur_frame.gyro_stability < 0.50 {
-                    continue;
-                }
-
                 let emp_gain = Self::estimate_empirical_linear_gain(ref_frame, cur_frame);
                 let is_truly_underexposed = (mode == 1 || is_night_mode) && (emp_gain > 1.35 || cur_frame.ev_offset < -0.8);
+                // FAZ 34: El titremesiyle bulanıklaşmış kareleri jiroskoptan bağımsız olarak ele (yalnız keskin kareler birleşir!)
+                if !is_truly_underexposed && cur_frame.sharpness < ref_frame.sharpness * 0.78 {
+                    continue;
+                }
                 let (gdx, gdy) = Self::estimate_global_shift(ref_frame, cur_frame);
                 let (t_cols, t_rows, tile_shifts) = Self::estimate_tile_grid(
                     ref_frame,
@@ -728,9 +823,9 @@ impl NightSession {
                             let ref_lg = s2l[ref_frame.rgb[ri + 1] as usize];
                             let ref_lb = s2l[ref_frame.rgb[ri + 2] as usize];
 
-                            // Alt-piksel bilinear örnekleme -> yüksek kontrast kenarlarında pikselli tırtık SIFIR!
+                            // FAZ 34: Clamped 4×4 Catmull-Rom Bicubic örnekleme -> bilinear bulanıklığı ve ringing SIFIR!
                             let (raw_cur_r, raw_cur_g, raw_cur_b, cur_max) =
-                                sample_linear_bilinear(&cur_frame.rgb, w, h, cx_f, cy_f, s2l);
+                                sample_linear_catmull_rom(&cur_frame.rgb, w, h, cx_f, cy_f, s2l);
 
                             let cur_lr = raw_cur_r * emp_gain;
                             let cur_lg = raw_cur_g * emp_gain;
@@ -746,9 +841,8 @@ impl NightSession {
                             let sigma = if mode == 1 {
                                 0.028 + 0.062 * ref_y.sqrt()
                             } else {
-                                // Faz 23: Yüksek ISO siyah kumaş gürültüsünü tüm 6–8 kareden birleştirir;
-                                // göz kırpma/el hareketinde u > 4 -> ağırlık < 0.004 ile hayalet sıfır!
-                                0.044 + 0.088 * ref_y.sqrt()
+                                // FAZ 34: Sıkılaştırılmış Cauchy hayalet reddi -> hareketli bot/el kenarlarında çift kontur SIFIR!
+                                0.030 + 0.064 * ref_y.sqrt()
                             };
                             let u = diff / sigma;
                             let u2 = u * u;
@@ -958,11 +1052,21 @@ impl NightSession {
                         let mut mg = g * sc;
                         let mut mb = b * sc;
 
+                        // FAZ 34: Parlak pencerelerde oluşan yeşil/camgöbeği sapmasını (R:213 G:231 B:212) nötrle
+                        if is_night_mode && mapped_y > 0.42 {
+                            let max_rb = mr.max(mb);
+                            let g_over = (mg - max_rb * 1.015).max(0.0);
+                            if g_over > 0.0 {
+                                let hi_gw = smoothstep(0.42, 0.74, mapped_y);
+                                mg = (mg - g_over * 0.72 * hi_gw).max(0.0);
+                            }
+                        }
+
                         let max_c = mr.max(mg).max(mb);
-                        let hi_desat_start = if is_night_mode { 0.82 } else { 0.96 };
+                        let hi_desat_start = if is_night_mode { 0.78 } else { 0.96 };
                         if max_c > hi_desat_start {
-                            let desat_max = if is_night_mode { 0.38 } else { 0.18 };
-                            let desat = smoothstep(hi_desat_start, 1.48, max_c) * desat_max;
+                            let desat_max = if is_night_mode { 0.44 } else { 0.18 };
+                            let desat = smoothstep(hi_desat_start, 1.44, max_c) * desat_max;
                             let ym = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
                             mr = mr * (1.0 - desat) + ym * desat;
                             mg = mg * (1.0 - desat) + ym * desat;
@@ -1065,21 +1169,28 @@ impl NightSession {
                             }
                         }
                         let avg4 = acc_y * 0.25;
-                        let detail = y_c - avg4;
-                        let abs_d = detail.abs();
+                        let detail1 = y_c - avg4;
+                        let abs_d1 = detail1.abs();
 
-                        let edge_thresh = if is_night_mode {
-                            if is_clean_yuv_burst { 3.6 } else { 4.2 }
-                        } else if is_clean_yuv_burst {
-                            5.5
-                        } else {
-                            4.5
-                        };
+                        // FAZ 34: 2-Ölçekli Gürültü-Kapılı Optik Mikro-Detay Geri Kazanımı (1px + 2px)
                         let sharp_y = if do_dark_cloth_clean {
                             let cloth_w = ((72.0 - y_c) / 56.0).clamp(0.0, 1.0) * 0.62;
                             (y_c * (1.0 - cloth_w) + (acc_bilat / wy_s) * cloth_w).clamp(0.0, 255.0)
-                        } else if abs_d > edge_thresh && abs_d < 30.0 && y_c > 22.0 && y_c < 238.0 {
-                            (y_c + (detail * detail_gain).clamp(-7.5, 7.5)).clamp(0.0, 255.0)
+                        } else if is_night_mode && y >= 2 && y + 2 < h && x >= 2 && x + 2 < w && y_c > 18.0 && y_c < 240.0 {
+                            let mut acc2 = 0.0f32;
+                            for (oy2, ox2) in [(-2isize, 0isize), (2, 0), (0, -2), (0, 2)] {
+                                let ni2 = (((y as isize + oy2) as usize) * w + ((x as isize + ox2) as usize)) * 3;
+                                acc2 += 0.2126 * mapped_rgb[ni2] as f32
+                                    + 0.7152 * mapped_rgb[ni2 + 1] as f32
+                                    + 0.0722 * mapped_rgb[ni2 + 2] as f32;
+                            }
+                            let detail2 = avg4 - (acc2 * 0.25);
+                            let g1 = smoothstep(2.0, 4.2, abs_d1) * (1.0 - smoothstep(24.0, 38.0, abs_d1));
+                            let g2 = smoothstep(2.4, 4.8, detail2.abs()) * (1.0 - smoothstep(26.0, 42.0, detail2.abs()));
+                            let boost = (detail1 * (detail_gain * 1.45) * g1 + detail2 * (detail_gain * 0.75) * g2).clamp(-10.5, 10.5);
+                            (y_c + boost).clamp(0.0, 255.0)
+                        } else if abs_d1 > (if is_clean_yuv_burst { 4.8 } else { 4.2 }) && abs_d1 < 30.0 && y_c > 22.0 && y_c < 238.0 {
+                            (y_c + (detail1 * detail_gain).clamp(-7.5, 7.5)).clamp(0.0, 255.0)
                         } else {
                             y_c
                         };

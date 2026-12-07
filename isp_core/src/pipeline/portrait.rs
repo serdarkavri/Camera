@@ -1962,3 +1962,242 @@ pub fn enhance_true_detail_natural_skin_in_place(
     true
 }
 
+
+
+/// FAZ 34: Arka Plan Profesyonel Fotoğraf & Gemini AI ISP Yönetmeni Motoru (`enhance_pro_master_in_place`):
+/// - API kapalıyken yerel Pro ISP parametreleriyle, API açıkken Gemini AI sahne analizinden gelen
+///   güvenli sıkıştırılmış parametrelerle tam çözünürlüklü (12MP/48MP) görüntüyü piksellerini
+///   uydurmadan (%0 halüsinasyon) geliştirir!
+/// - REGRESYON KORUMASI (Guard 6): Arka kamerada (`is_front == false`) uzamsal luma bulanıklaştırma %0'dır.
+/// - Aşamalar:
+///   1) Güvenli WB kazancı + parlak pencere yeşil/camgöbeği sapması temizleyici.
+///   2) 1/8 ölçekli yerel 3D mikro-kontrast (siyahları ezmeden) + pürüzsüz gölge açma + parlama omuzu.
+///   3) 2-ölçekli (1px + 2px) gürültü-kapılı optik PSF dekonvolüsyon (mantar pano, yazı, kumaş netliği).
+///   4) Yalnızca gölgelerde (`Y < 86`) kenar-korumalı chroma temizliği (luma dokusuna dokunmaz!).
+pub fn enhance_pro_master_in_place(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    is_front: bool,
+    wb_r: f32,
+    wb_g: f32,
+    wb_b: f32,
+    deconv_strength: f32,
+    micro_clarity: f32,
+    shadow_lift: f32,
+    highlight_rolloff: f32,
+    highlight_desat: f32,
+    chroma_clean: f32,
+) -> bool {
+    let pixels = width * height;
+    if width < 64 || height < 64 || rgba.len() < pixels * 4 {
+        return false;
+    }
+
+    // Tüm parametreleri fiziksel olarak güvenli sınırlara kilitle (Gemini AI uç değer dönse bile bozulma %0!)
+    let g_r = wb_r.clamp(0.90, 1.12);
+    let g_g = wb_g.clamp(0.92, 1.08);
+    let g_b = wb_b.clamp(0.90, 1.12);
+    let deconv = deconv_strength.clamp(0.0, 0.85);
+    let clarity = micro_clarity.clamp(0.0, 0.28);
+    let sh_lift = shadow_lift.clamp(0.0, 0.36);
+    let hi_roll = highlight_rolloff.clamp(0.0, 1.0);
+    let hi_desat = highlight_desat.clamp(0.0, 0.55);
+    let ch_clean = chroma_clean.clamp(0.0, 0.90);
+
+    let s2l = srgb_to_linear_lut();
+    let l2s = linear_to_srgb_lut();
+
+    get_isp_pool().install(|| {
+        // 1. 1/8 ölçekli yerel aydınlatma haritası
+        let bw = (width / 8).max(16);
+        let bh = (height / 8).max(16);
+        let mut base_y = vec![0.0f32; bw * bh];
+        base_y.par_chunks_mut(bw).enumerate().for_each(|(by, row)| {
+            let sy = (by * 8).min(height - 1);
+            let off = sy * width * 4;
+            for bx in 0..bw {
+                let sx = (bx * 8).min(width - 1);
+                let i = off + sx * 4;
+                let lr = s2l[rgba[i] as usize] * g_r;
+                let lg = s2l[rgba[i + 1] as usize] * g_g;
+                let lb = s2l[rgba[i + 2] as usize] * g_b;
+                row[bx] = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+            }
+        });
+        let smooth_base = box_blur_plane(&base_y, bw, bh, 4);
+        let bx_scale = (bw - 1) as f32 / (width - 1).max(1) as f32;
+        let by_scale = (bh - 1) as f32 / (height - 1).max(1) as f32;
+
+        // 2. Doğrusal ışıkta WB + Pencere Yeşil Sapması Temizliği + Yerel Mikro-Kontrast + Parlama Omuzu
+        let mut y_plane = vec![0.0f32; pixels];
+        let mut cb_plane = vec![0.0f32; pixels];
+        let mut cr_plane = vec![0.0f32; pixels];
+
+        let shoulder = (0.86 - 0.18 * hi_roll).clamp(0.68, 0.88);
+        let headroom = 0.996 - shoulder;
+
+        rgba.par_chunks(width * 4)
+            .zip(y_plane.par_chunks_mut(width))
+            .zip(cb_plane.par_chunks_mut(width))
+            .zip(cr_plane.par_chunks_mut(width))
+            .enumerate()
+            .for_each(|(y, (((row, y_row), cb_row), cr_row))| {
+                let fy = y as f32 * by_scale;
+                let y0 = (fy.floor() as usize).min(bh - 1);
+                let y1 = (y0 + 1).min(bh - 1);
+                let ty = fy - y0 as f32;
+
+                for x in 0..width {
+                    let fx = x as f32 * bx_scale;
+                    let x0 = (fx.floor() as usize).min(bw - 1);
+                    let x1 = (x0 + 1).min(bw - 1);
+                    let tx = fx - x0 as f32;
+
+                    let local_y = smooth_base[y0 * bw + x0] * (1.0 - tx) * (1.0 - ty)
+                        + smooth_base[y0 * bw + x1] * tx * (1.0 - ty)
+                        + smooth_base[y1 * bw + x0] * (1.0 - tx) * ty
+                        + smooth_base[y1 * bw + x1] * tx * ty;
+
+                    let mut lr = s2l[row[x * 4] as usize] * g_r;
+                    let mut lg = s2l[row[x * 4 + 1] as usize] * g_g;
+                    let mut lb = s2l[row[x * 4 + 2] as usize] * g_b;
+                    let mut yv = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+
+                    // Parlak pencere/lamba yeşil kanal taşmasını nötrle
+                    if yv > 0.42 && hi_desat > 0.05 {
+                        let max_rb = lr.max(lb);
+                        let g_over = (lg - max_rb * 1.015).max(0.0);
+                        if g_over > 0.0 {
+                            let hw = smoothstep(0.42, 0.74, yv);
+                            lg = (lg - g_over * (0.45 + 0.55 * hi_desat).min(0.80) * hw).max(0.0);
+                            yv = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+                        }
+                    }
+
+                    // Yerel mikro-kontrast (siyah tabanına dokunmaz!)
+                    let ratio = (yv / local_y.max(0.015)).clamp(0.65, 1.45);
+                    let mid_gate = smoothstep(0.012, 0.055, yv) * (1.0 - smoothstep(0.70, 0.94, yv));
+                    let clarity_mult = 1.0 + (ratio - 1.0) * clarity * mid_gate;
+
+                    // Pürüzsüz gölge açma
+                    let dark_w = 1.0 - smoothstep(0.015, 0.22, local_y);
+                    let sh_mult = 1.0 + sh_lift * dark_w * smoothstep(0.004, 0.025, yv);
+
+                    let y_adj = yv * clarity_mult * sh_mult;
+                    let y_out = if y_adj <= shoulder {
+                        y_adj
+                    } else {
+                        let ex = y_adj - shoulder;
+                        shoulder + (headroom * ex) / (headroom + ex)
+                    };
+
+                    let sc = if yv > 1e-5 { y_out / yv } else { 1.0 };
+                    let mut mr = lr * sc;
+                    let mut mg = lg * sc;
+                    let mut mb = lb * sc;
+
+                    let max_c = mr.max(mg).max(mb);
+                    if max_c > 0.80 && hi_desat > 0.02 {
+                        let desat = smoothstep(0.80, 1.42, max_c) * hi_desat;
+                        let ym = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
+                        mr = mr * (1.0 - desat) + ym * desat;
+                        mg = mg * (1.0 - desat) + ym * desat;
+                        mb = mb * (1.0 - desat) + ym * desat;
+                    }
+
+                    let sr = lin_to_srgb_u8(mr, l2s) as f32;
+                    let sg = lin_to_srgb_u8(mg, l2s) as f32;
+                    let sb = lin_to_srgb_u8(mb, l2s) as f32;
+
+                    let yc = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                    y_row[x] = yc;
+                    cb_row[x] = (sb - yc) * 0.5389;
+                    cr_row[x] = (sr - yc) * 0.6350;
+                }
+            });
+
+        // 3. 2-Ölçekli Gürültü-Kapılı Optik PSF Dekonvolüsyon (1px + 2px) + Gölge Chroma Temizliği
+        //    - Arka kamerada uzamsal luma bulanıklaştırma %0'dır!
+        //    - Ön kamerada cilt bölgesinde aşırı keskinleştirme kısıtlanır (gözenekler doğal kalır).
+        rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, out_row)| {
+            let r_off = y * width;
+            for x in 0..width {
+                let idx = r_off + x;
+                let yc = y_plane[idx];
+                let mut cbf = cb_plane[idx];
+                let mut crf = cr_plane[idx];
+
+                let mut yf = yc;
+                if y >= 2 && y + 2 < height && x >= 2 && x + 2 < width {
+                    // Cilt olasılığı (ön kamerada aşırı dekonvolüsyonu yumuşatmak için)
+                    let skin_w = if is_front {
+                        let d_cb = (cbf - (-14.0)) / 19.0;
+                        let d_cr = (crf - 22.0) / 21.0;
+                        fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.75).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+
+                    if deconv > 0.02 && yc > 14.0 && yc < 242.0 {
+                        let b1 = 0.15
+                            * (y_plane[idx - width]
+                                + y_plane[idx + width]
+                                + y_plane[idx - 1]
+                                + y_plane[idx + 1])
+                            + 0.10
+                                * (y_plane[idx - width - 1]
+                                    + y_plane[idx - width + 1]
+                                    + y_plane[idx + width - 1]
+                                    + y_plane[idx + width + 1]);
+                        let d1 = yc - b1;
+
+                        let b2 = 0.25
+                            * (y_plane[idx - 2 * width]
+                                + y_plane[idx + 2 * width]
+                                + y_plane[idx - 2]
+                                + y_plane[idx + 2]);
+                        let d2 = b1 - b2;
+
+                        let g1 = smoothstep(1.6, 3.8, d1.abs()) * (1.0 - smoothstep(24.0, 38.0, d1.abs()));
+                        let g2 = smoothstep(2.0, 4.5, d2.abs()) * (1.0 - smoothstep(26.0, 42.0, d2.abs()));
+                        let l_gate = smoothstep(14.0, 34.0, yc) * (1.0 - smoothstep(228.0, 246.0, yc));
+                        let skin_damp = 1.0 - 0.55 * skin_w;
+
+                        let boost = ((d1 * 0.68 * g1 + d2 * 0.34 * g2) * deconv * l_gate * skin_damp)
+                            .clamp(-11.5, 11.5);
+                        yf = (yc + boost).clamp(0.0, 255.0);
+                    }
+
+                    // Yalnızca koyu gölgelerde (yc < 86) kenar-korumalı 3x3 chroma temizliği
+                    if ch_clean > 0.05 && yc < 86.0 {
+                        let sh_blend = ((86.0 - yc) / 70.0).clamp(0.0, 1.0) * ch_clean * (1.0 - 0.45 * skin_w);
+                        let mut wsum = 1.0f32;
+                        let mut acb = cbf;
+                        let mut acr = crf;
+                        for (oy, ox) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                            let ni = ((y as isize + oy) as usize) * width + ((x as isize + ox) as usize);
+                            let dy = (y_plane[ni] - yc) * 0.12;
+                            let w = fast_exp_neg(dy * dy);
+                            acb += cb_plane[ni] * w;
+                            acr += cr_plane[ni] * w;
+                            wsum += w;
+                        }
+                        cbf = cbf * (1.0 - sh_blend) + (acb / wsum) * sh_blend;
+                        crf = crf * (1.0 - sh_blend) + (acr / wsum) * sh_blend;
+                    }
+                }
+
+                let fr = (yf + 1.5748 * crf).clamp(0.0, 255.0) as u8;
+                let fb = (yf + 1.8556 * cbf).clamp(0.0, 255.0) as u8;
+                let fg = ((yf - 0.2126 * fr as f32 - 0.0722 * fb as f32) / 0.7152).clamp(0.0, 255.0) as u8;
+
+                out_row[x * 4] = fr;
+                out_row[x * 4 + 1] = fg;
+                out_row[x * 4 + 2] = fb;
+            }
+        });
+    });
+
+    true
+}

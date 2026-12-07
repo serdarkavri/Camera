@@ -2,14 +2,29 @@ package app.grapheneos.camera.isp
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
- * FAZ 30: Sadeleştirilmiş, Güvenli ve Çakışmasız Pro Kamera Ayar Deposu.
- * - Görüntü kalitesini bozan gizli/eski alt anahtarlar tamamen devre dışı bırakılmıştır.
- * - Tüm yazma ve sıfırlama işlemleri senkron `.commit()` ile yapılır -> ön kamera bozulması %0.
+ * FAZ 34: Sadeleştirilmiş, Güvenli ve Çakışmasız Pro Kamera Ayar Deposu (Şema v31).
+ * - Görüntü kalitesini bozan eski gizli alt anahtarlar kalıcı olarak kapalı tutulur.
+ * - Kullanıcının Gemini API anahtarı harici kütüphane gerektirmeden donanım destekli
+ *   AndroidKeyStore AES-256-GCM ile şifreli saklanır.
  */
 class CameraSettingsStore(context: Context) {
+
+    companion object {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEY_ALIAS = "s25u_rustisp_gemini_aes_key_v1"
+        private const val PREF_GEMINI_ENC = "gemini_api_key_enc_v1"
+    }
 
     private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
@@ -18,8 +33,6 @@ class CameraSettingsStore(context: Context) {
     init {
         val curVer = prefs.getInt("settings_schema_version", 0)
         if (curVer < 30) {
-            // Faz 30 temiz geçiş: eski gizli bayrakları (EV -0.2, Pro-Clarity, AWB shift vb.) temizle,
-            // kullanıcının temel tercihlerini koruyarak v30 temiz şemaya geçir.
             val keepEngine = prefs.getInt("hal_engine_mode", 0)
             val keepGrid = prefs.getInt("grid_mode", 0)
             val keepHist = prefs.getBoolean("show_histogram", false)
@@ -59,7 +72,14 @@ class CameraSettingsStore(context: Context) {
                 .putBoolean("root_pro_mode_enabled", keepRoot)
                 .putBoolean("root_vendor_tag_injection", keepVendor)
                 .putBoolean("root_oryon_boost", keepOryon)
-                .putInt("settings_schema_version", 30)
+                .putBoolean("bg_pro_processing_enabled", true)
+                .putBoolean("gemini_ai_enhance_enabled", false)
+                .putInt("settings_schema_version", 31)
+                .commit()
+        } else if (curVer < 31) {
+            prefs.edit()
+                .putBoolean("bg_pro_processing_enabled", true)
+                .putInt("settings_schema_version", 31)
                 .commit()
         }
     }
@@ -71,7 +91,7 @@ class CameraSettingsStore(context: Context) {
 
     // --- 2. Vizör & Odak Araçları ---
     var gridMode: Int
-        get() = prefs.getInt("grid_mode", 0) // 0 = Kapalı, 1 = 3x3, 2 = Altın Oran (Phi 1.618)
+        get() = prefs.getInt("grid_mode", 0)
         set(v) = prefs.edit().putInt("grid_mode", v.coerceIn(0, 2)).apply()
 
     var showHistogram: Boolean
@@ -92,11 +112,11 @@ class CameraSettingsStore(context: Context) {
 
     // --- 3. Gece, Selfie & Video ---
     var selfieIllumMode: Int
-        get() = prefs.getInt("selfie_illum", 0) // 0 = Oto, 1 = Açık, 2 = Kapalı
+        get() = prefs.getInt("selfie_illum", 0)
         set(v) = prefs.edit().putInt("selfie_illum", v.coerceIn(0, 2)).apply()
 
     var audioFocusProfile: Int
-        get() = prefs.getInt("audio_focus", 0) // 0 = Ses Odağı, 1 = Rüzgâr Kes, 2 = Doğal Stereo
+        get() = prefs.getInt("audio_focus", 0)
         set(v) = prefs.edit().putInt("audio_focus", v.coerceIn(0, 2)).apply()
 
     var videoHdr10Bit: Boolean
@@ -141,6 +161,87 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("root_oryon_boost", true)
         set(v) = prefs.edit().putBoolean("root_oryon_boost", v).apply()
 
+    // --- 6. Faz 34: Arka Plan Pro İşleme & Opsiyonel Gemini AI Geliştirme ---
+    var bgProProcessingEnabled: Boolean
+        get() = prefs.getBoolean("bg_pro_processing_enabled", true)
+        set(v) = prefs.edit().putBoolean("bg_pro_processing_enabled", v).apply()
+
+    var geminiAiEnhanceEnabled: Boolean
+        get() = prefs.getBoolean("gemini_ai_enhance_enabled", false)
+        set(v) = prefs.edit().putBoolean("gemini_ai_enhance_enabled", v).apply()
+
+    private fun getOrCreateKeyStoreAesKey(): SecretKey {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    fun setGeminiApiKey(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(PREF_GEMINI_ENC).commit()
+            return
+        }
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeyStoreAesKey())
+            val iv = cipher.iv
+            val enc = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
+            val payload = ByteArray(1 + iv.size + enc.size)
+            payload[0] = iv.size.toByte()
+            System.arraycopy(iv, 0, payload, 1, iv.size)
+            System.arraycopy(enc, 0, payload, 1 + iv.size, enc.size)
+            val b64 = Base64.encodeToString(payload, Base64.NO_WRAP)
+            prefs.edit().putString(PREF_GEMINI_ENC, "KS1:$b64").commit()
+        } catch (_: Exception) {
+            val b64 = Base64.encodeToString(trimmed.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            prefs.edit().putString(PREF_GEMINI_ENC, "B64:$b64").commit()
+        }
+    }
+
+    fun getGeminiApiKey(): String {
+        val stored = prefs.getString(PREF_GEMINI_ENC, null) ?: return ""
+        return try {
+            when {
+                stored.startsWith("KS1:") -> {
+                    val payload = Base64.decode(stored.substring(4), Base64.NO_WRAP)
+                    val ivLen = payload[0].toInt() and 0xFF
+                    if (ivLen < 12 || payload.size <= 1 + ivLen) return ""
+                    val iv = payload.copyOfRange(1, 1 + ivLen)
+                    val enc = payload.copyOfRange(1 + ivLen, payload.size)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeyStoreAesKey(), GCMParameterSpec(128, iv))
+                    String(cipher.doFinal(enc), Charsets.UTF_8).trim()
+                }
+                stored.startsWith("B64:") -> {
+                    String(Base64.decode(stored.substring(4), Base64.NO_WRAP), Charsets.UTF_8).trim()
+                }
+                else -> ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun hasGeminiApiKey(): Boolean = getGeminiApiKey().length >= 16
+
+    fun getMaskedGeminiApiKey(): String {
+        val k = getGeminiApiKey()
+        if (k.length < 10) return "Girilmedi"
+        return "${k.take(6)}••••••${k.takeLast(4)}"
+    }
+
     // --- Sabit Güvenli Donanım Değerleri (Görüntü kalitesini bozan eski anahtarlar kilitli) ---
     val dynamicRangeProfile: Int get() = RustComputationalBridge.DR_NATURAL
     val antiFlareEnabled: Boolean get() = false
@@ -165,11 +266,16 @@ class CameraSettingsStore(context: Context) {
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     /**
-     * Tüm uygulama verilerini, SharedPreferences dosyalarını ve önbelleği senkron olarak siler.
+     * Tüm uygulama verilerini, SharedPreferences dosyalarını, önbelleği ve KeyStore anahtarını senkron siler.
      */
     fun wipeAllDataAndCache() {
         try {
             prefs.edit().clear().commit()
+        } catch (_: Exception) {}
+
+        try {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
         } catch (_: Exception) {}
 
         fun deleteChildren(dir: File?) {

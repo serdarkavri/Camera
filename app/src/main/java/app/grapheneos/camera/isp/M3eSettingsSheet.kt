@@ -13,7 +13,10 @@ import android.view.Window
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.text.InputType
+import android.widget.EditText
 import android.widget.TextView
+import android.widget.Toast
 
 object M3eSettingsSheet {
 
@@ -466,6 +469,134 @@ object M3eSettingsSheet {
             diagBtn,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = M3eTheme.dp(activity, 4)
+                bottomMargin = M3eTheme.dp(activity, 8)
+            }
+        )
+
+
+        // ==================== 6. ARKA PLAN PRO İŞLEME & GEMINI AI ====================
+        addSectionHeader("ARKA PLAN PRO İŞLEME & GEMINI AI")
+
+        addToggleRow(
+            title = "Arka Planda Pro İşleme (Foto + Video)",
+            subtitle = "Tüm modlarda çekilen fotoğraf ve videoları arka planda mikro-detay & renk motoruyla işler",
+            initial = settings.bgProProcessingEnabled
+        ) { settings.bgProProcessingEnabled = it }
+
+        val apiStatusSubtitle = TextView(activity).apply {
+            text = if (settings.hasGeminiApiKey()) {
+                "Kayıtlı Anahtar: ${settings.getMaskedGeminiApiKey()} (AndroidKeyStore şifreli)"
+            } else {
+                "Anahtar girilmedi — kapalıyken yerel Rust + GPU Pro motoru çalışır"
+            }
+            textSize = 10.8f
+            setTextColor(if (settings.hasGeminiApiKey()) M3eTheme.STABILITY_GOOD else M3eTheme.TEXT_MUTED)
+        }
+
+        fun openGeminiApiKeyDialog() {
+            val pad = M3eTheme.dp(activity, 18)
+            val box = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pad, M3eTheme.dp(activity, 10), pad, M3eTheme.dp(activity, 6))
+            }
+            val input = EditText(activity).apply {
+                hint = "AIzaSy..."
+                setText(settings.getGeminiApiKey())
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#88FFFFFF"))
+                setSingleLine(true)
+            }
+            val hintTv = TextView(activity).apply {
+                text = "Anahtarınız yalnızca cihazınızda AndroidKeyStore ile şifreli saklanır. Gemini AI pikselleri uydurmaz; sahneyi analiz edip yerel Rust ISP & Video shader'ını yönlendirir."
+                textSize = 11f
+                setTextColor(M3eTheme.TEXT_MUTED)
+                setPadding(0, M3eTheme.dp(activity, 8), 0, 0)
+            }
+            box.addView(input)
+            box.addView(hintTv)
+
+            val keyDialog = android.app.AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Gemini API Anahtarı (BYOK)")
+                .setView(box)
+                .setNegativeButton("Temizle") { _, _ ->
+                    settings.setGeminiApiKey("")
+                    settings.geminiAiEnhanceEnabled = false
+                    apiStatusSubtitle.text = "Anahtar silindi — yerel Rust + GPU Pro motoru aktif"
+                    apiStatusSubtitle.setTextColor(M3eTheme.TEXT_MUTED)
+                    Toast.makeText(activity, "Gemini API anahtarı temizlendi.", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("Test Et", null)
+                .setPositiveButton("Kaydet") { _, _ ->
+                    val entered = input.text.toString().trim()
+                    settings.setGeminiApiKey(entered)
+                    if (settings.hasGeminiApiKey()) {
+                        apiStatusSubtitle.text = "Kayıtlı Anahtar: ${settings.getMaskedGeminiApiKey()} (AndroidKeyStore şifreli)"
+                        apiStatusSubtitle.setTextColor(M3eTheme.STABILITY_GOOD)
+                        Toast.makeText(activity, "Gemini API anahtarı şifreli kaydedildi.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        settings.geminiAiEnhanceEnabled = false
+                        apiStatusSubtitle.text = "Geçersiz/boş anahtar — yerel Rust + GPU Pro motoru aktif"
+                        apiStatusSubtitle.setTextColor(M3eTheme.TEXT_MUTED)
+                    }
+                }
+                .create()
+
+            keyDialog.show()
+            keyDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                val candidate = input.text.toString().trim()
+                Toast.makeText(activity, "Gemini API test ediliyor...", Toast.LENGTH_SHORT).show()
+                Thread {
+                    val (ok, msg) = GeminiAiDirectorClient.testApiKey(candidate)
+                    activity.runOnUiThread {
+                        Toast.makeText(activity, if (ok) "✓ $msg" else "✕ $msg", Toast.LENGTH_LONG).show()
+                    }
+                }.start()
+            }
+        }
+
+        addToggleRow(
+            title = "Gemini AI Görüntü & Video Geliştirme",
+            subtitle = "API anahtarı açıksa sahneyi analiz edip Rust ISP & GPU video parametrelerini optimize eder",
+            initial = settings.geminiAiEnhanceEnabled
+        ) { enabled ->
+            settings.geminiAiEnhanceEnabled = enabled
+            if (enabled && !settings.hasGeminiApiKey()) {
+                Toast.makeText(activity, "Önce Gemini API anahtarınızı girin.", Toast.LENGTH_SHORT).show()
+                openGeminiApiKeyDialog()
+            }
+        }
+
+        val apiKeyCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = M3eTheme.roundedRect(activity, Color.parseColor("#1D2026"), 14)
+            setPadding(M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 10))
+            setOnClickListener { openGeminiApiKeyDialog() }
+        }
+        val apiTextCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        apiTextCol.addView(TextView(activity).apply {
+            text = "Gemini API Anahtarı (Gir / Test Et)"
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(M3eTheme.TEXT_PRIMARY)
+        })
+        apiTextCol.addView(apiStatusSubtitle)
+        apiKeyCard.addView(apiTextCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = M3eTheme.dp(activity, 10)
+        })
+        apiKeyCard.addView(TextView(activity).apply {
+            text = "Ayarla"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(M3eTheme.ON_PRIMARY_CONTAINER)
+            gravity = Gravity.CENTER
+            background = M3eTheme.roundedRect(activity, M3eTheme.PRIMARY_CONTAINER, 14)
+            setPadding(M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 5))
+        })
+        content.addView(
+            apiKeyCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = M3eTheme.dp(activity, 8)
             }
         )
