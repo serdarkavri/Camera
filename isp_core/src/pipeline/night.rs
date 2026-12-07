@@ -848,9 +848,9 @@ impl NightSession {
                             let u2 = u * u;
                             let motion_w = 1.0 / (1.0 + u2 * u2);
 
-                            let pix_w = if is_truly_underexposed {
-                                // Yalnızca pürüzsüz (blur'lu) parlama maskesi içinde -1.5 EV kareden ışık detayı kurtar!
-                                // Maske dışındaki yüz/cilt/kıyafet piksellerine sert sıçrama ASLA yapmaz.
+                            if is_truly_underexposed {
+                                // FAZ 36 KRİTİK: Kısa pozlamalı parlama-koruma karesi monitör/pencere içinde
+                                // `emp_gain` (4.5x) ile çarpılmadan HAM (1.10x) olarak harmanlanır -> monitör beyaz patlamaz!
                                 let hi_m = if let Some(ref mask) = smooth_hi_mask {
                                     let mx_f = x as f32 * mx_scale;
                                     let mx0 = (mx_f.floor() as usize).min(mw - 1);
@@ -863,19 +863,29 @@ impl NightSession {
                                 } else {
                                     0.0
                                 };
-                                // İkincil kare kendisi de 255'e patladıysa kurtarma ekleme (mavi/beyaz hale önlenir)
                                 let cur_valid = 1.0 - smoothstep(0.94, 0.995, cur_max);
-                                let hi_w = hi_m * cur_valid * 5.0;
-                                stab_w * border_w * (motion_w * 0.45 + hi_w)
+                                let hi_w = stab_w * border_w * hi_m * cur_valid * 6.5;
+                                let norm_w = stab_w * border_w * motion_w * (1.0 - hi_m) * 0.35;
+                                if hi_w > 0.01 {
+                                    r_row[x] += (raw_cur_r * 1.10).min(1.0) * hi_w;
+                                    g_row[x] += (raw_cur_g * 1.10).min(1.0) * hi_w;
+                                    b_row[x] += (raw_cur_b * 1.10).min(1.0) * hi_w;
+                                    w_row[x] += hi_w;
+                                }
+                                if norm_w > 0.01 {
+                                    r_row[x] += cur_lr * norm_w;
+                                    g_row[x] += cur_lg * norm_w;
+                                    b_row[x] += cur_lb * norm_w;
+                                    w_row[x] += norm_w;
+                                }
                             } else {
-                                stab_w * border_w * motion_w
-                            };
-
-                            if pix_w > 0.01 {
-                                r_row[x] += cur_lr * pix_w;
-                                g_row[x] += cur_lg * pix_w;
-                                b_row[x] += cur_lb * pix_w;
-                                w_row[x] += pix_w;
+                                let pix_w = stab_w * border_w * motion_w;
+                                if pix_w > 0.01 {
+                                    r_row[x] += cur_lr * pix_w;
+                                    g_row[x] += cur_lg * pix_w;
+                                    b_row[x] += cur_lb * pix_w;
+                                    w_row[x] += pix_w;
+                                }
                             }
                         }
                     });
@@ -958,8 +968,8 @@ impl NightSession {
             let is_clean_yuv_burst = self.frames.len() >= 5;
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
                 match mode {
-                    0 => (0.30 + 4.30 * scene_darkness, 0.66f32, 0.000f32, 0.0003f32, 0.22f32), // Night Sight Arka (1.30x .. 5.6x, keskin mikro-detay)
-                    3 => (0.22 + 3.00 * scene_darkness, 0.70f32, 0.000f32, 0.0004f32, 0.16f32), // Night Sight Selfie (1.22x .. 4.22x)
+                    0 => (3.80 * scene_darkness, 0.70f32, 0.000f32, 0.0005f32, 0.20f32), // Night Sight Arka (Aydınlıkta 1.0x derin siyah, zifiri karanlıkta 4.8x)
+                    3 => (2.60 * scene_darkness, 0.72f32, 0.000f32, 0.0006f32, 0.15f32), // Night Sight Selfie
                     4 => (0.00f32, 0.88f32, 0.000f32, 0.0030f32, 0.08f32),
                     _ => (0.06f32, 0.82f32, 0.000f32, 0.0030f32, 0.12f32),
                 }

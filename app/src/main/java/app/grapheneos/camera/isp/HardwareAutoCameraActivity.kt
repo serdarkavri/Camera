@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz35"
+        private const val TAG = "M3eHardwareFaz36"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1880,7 +1880,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             }
             M3eLaunchGuard.lastCapturedUri = uri
             M3eLaunchGuard.lastCapturedIsVideo = false
-            if (settings.bgProProcessingEnabled) {
+            val wantBgOnThisFrame = settings.bgProProcessingEnabled &&
+                (photoSubMode != PhotoSubMode.NIGHT || (settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()))
+            if (wantBgOnThisFrame) {
                 val frontNow = (lensFacing == CameraSelector.LENS_FACING_FRONT)
                 val nightNow = (photoSubMode == PhotoSubMode.NIGHT)
                 val portraitNow = (photoSubMode == PhotoSubMode.PORTRAIT)

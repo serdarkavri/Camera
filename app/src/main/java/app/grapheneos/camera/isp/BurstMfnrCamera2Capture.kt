@@ -42,7 +42,7 @@ import kotlin.math.roundToInt
  * - Selfie Işığı aktifken otomatik `-0.20 EV` pozlama koruması ile yüz patlamasını önler.
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2Faz34"
+    private const val TAG = "BurstMfnrCam2Faz36"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -375,11 +375,11 @@ object BurstMfnrCamera2Capture {
             val zHi = maxOf(minZoom, maxZoom)
             val clampedZoom = zoomRatio.coerceIn(zLo, zHi)
 
-            // FAZ 33: Gece ısınmasında +0.30 EV kullanarak gerçek ortam ışığını ISO tavana çarpmadan ölç!
+            // FAZ 36: Gece ısınmasında 0.0 EV ile gerçek sahne ışığını bozmadan ölç (monitör/pencere patlamaz!)
             val desiredEvBoost = when {
                 isSelfieLightActive && isFront -> -0.20f
-                isNightMode -> 0.30f
-                isLowLight -> 0.30f
+                isNightMode -> 0.0f
+                isLowLight -> 0.20f
                 else -> 0.0f
             }
             val targetEvIndex = aeCompRange?.let { rng ->
@@ -556,33 +556,34 @@ object BurstMfnrCamera2Capture {
                 val baseIso = safeClampInt(rawBaseIso, iLo, iHi)
                 val lockedFocusDist = lastFocusDistRef.get()
 
-                // FAZ 33: Sahne karanlığına uyarlanabilir pozlama (Cannot coerce value to an empty range %100 imkansız!)
+                // FAZ 36: 3-Kademeli Akıllı Gece Pozlaması (Aydınlık/Normal ofiste elde hareket bulanıklığı ve monitör patlaması %0!)
                 val evProxy = (baseExp / 1_000_000.0) * (baseIso / 100.0)
-                val isVeryDarkRoom = isLowLight || baseIso >= 1200 || evProxy >= 300.0
+                val isPitchDark = isLowLight || baseIso >= 1400 || evProxy >= 420.0
+                val isDimIndoor = !isPitchDark && (baseIso >= 650 || evProxy >= 140.0)
 
-                val maxNightIso = safeClampInt(if (isFront) 2800 else 4800, iLo, iHi)
-                val desiredLongExp = if (isVeryDarkRoom) {
-                    safeClampLong((baseExp * 3.8).toLong(), 105_000_000L, 165_000_000L)
-                } else {
-                    safeClampLong((baseExp * 2.2).toLong(), 45_000_000L, 95_000_000L)
+                val maxNightIso = safeClampInt(if (isFront) 2600 else 4200, iLo, iHi)
+                val desiredLongExp = when {
+                    isPitchDark -> safeClampLong((baseExp * 3.0).toLong(), 85_000_000L, 135_000_000L)
+                    isDimIndoor -> safeClampLong((baseExp * 1.5).toLong(), 33_000_000L, 60_000_000L)
+                    else -> safeClampLong(baseExp, 8_000_000L, 33_000_000L) // Normal/aydınlık oda: keskin hızlı enstantane!
                 }
                 val targetLongExp = safeClampLong(desiredLongExp, eLo, eHi)
 
-                val desiredLongIso = if (isVeryDarkRoom) {
-                    (baseIso * 1.85f).roundToInt()
-                } else {
-                    (baseIso * 1.15f).roundToInt()
+                val desiredLongIso = when {
+                    isPitchDark -> (baseIso * 1.60f).roundToInt()
+                    isDimIndoor -> (baseIso * 1.15f).roundToInt()
+                    else -> baseIso
                 }
                 val targetLongIso = safeClampInt(desiredLongIso, minOf(baseIso, maxNightIso), maxNightIso)
 
-                // 2 Kısa Pozlamalı Pencere/Kapı/Lamba Parlama Koruma Karesi
-                val desiredShortExp = if (isVeryDarkRoom) {
-                    safeClampLong((baseExp * 0.38).toLong(), 8_000_000L, 28_000_000L)
-                } else {
-                    safeClampLong((baseExp * 0.42).toLong(), 5_000_000L, 22_000_000L)
+                // 2 Kısa Pozlamalı Monitör/Pencere/Lamba Parlama Koruma Karesi (gerçek -2.0 EV)
+                val desiredShortExp = when {
+                    isPitchDark -> safeClampLong((baseExp * 0.32).toLong(), 8_000_000L, 24_000_000L)
+                    isDimIndoor -> safeClampLong((baseExp * 0.28).toLong(), 4_000_000L, 14_000_000L)
+                    else -> safeClampLong((baseExp * 0.25).toLong(), 2_000_000L, 8_000_000L)
                 }
                 val targetShortExp = safeClampLong(desiredShortExp, eLo, eHi)
-                val targetShortIso = safeClampInt((baseIso * 0.85f).roundToInt(), iLo, iHi)
+                val targetShortIso = safeClampInt((baseIso * 0.75f).roundToInt(), iLo, iHi)
 
                 // FAZ 32: Temiz Manuel 3A — CONTROL_MODE_AUTO + SCENE_MODE_DISABLED (FACE_PRIORITY ile çakışmaz!)
                 fun buildNightBracketReq(expNs: Long, isoVal: Int): CaptureRequest {

@@ -72,14 +72,16 @@ class CameraSettingsStore(context: Context) {
                 .putBoolean("root_pro_mode_enabled", keepRoot)
                 .putBoolean("root_vendor_tag_injection", keepVendor)
                 .putBoolean("root_oryon_boost", keepOryon)
-                .putBoolean("bg_pro_processing_enabled", true)
+                .putBoolean("bg_pro_processing_enabled", false)
                 .putBoolean("gemini_ai_enhance_enabled", false)
-                .putInt("settings_schema_version", 31)
+                .putString("gemini_model", "gemini-2.5-flash")
+                .putInt("settings_schema_version", 33)
                 .commit()
-        } else if (curVer < 31) {
+        } else if (curVer < 33) {
             prefs.edit()
-                .putBoolean("bg_pro_processing_enabled", true)
-                .putInt("settings_schema_version", 31)
+                .putBoolean("bg_pro_processing_enabled", false)
+                .putString("gemini_model", prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash")
+                .putInt("settings_schema_version", 33)
                 .commit()
         }
     }
@@ -163,12 +165,19 @@ class CameraSettingsStore(context: Context) {
 
     // --- 6. Faz 34: Arka Plan Pro İşleme & Opsiyonel Gemini AI Geliştirme ---
     var bgProProcessingEnabled: Boolean
-        get() = prefs.getBoolean("bg_pro_processing_enabled", true)
+        get() = prefs.getBoolean("bg_pro_processing_enabled", false)
         set(v) = prefs.edit().putBoolean("bg_pro_processing_enabled", v).apply()
 
     var geminiAiEnhanceEnabled: Boolean
         get() = prefs.getBoolean("gemini_ai_enhance_enabled", false)
         set(v) = prefs.edit().putBoolean("gemini_ai_enhance_enabled", v).apply()
+
+    var geminiModel: String
+        get() = prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
+        set(v) {
+            val clean = v.trim().ifEmpty { "gemini-2.5-flash" }
+            prefs.edit().putString("gemini_model", clean).apply()
+        }
 
     private fun getOrCreateKeyStoreAesKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
