@@ -816,7 +816,6 @@ object BurstMfnrCamera2Capture {
                     ExifInterface.TAG_EXPOSURE_TIME,
                     String.format(java.util.Locale.US, "%.6f", repExpNs / 1_000_000_000.0)
                 )
-                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, repIso.toString())
                 @Suppress("DEPRECATION")
                 exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, repIso.toString())
                 if (focalLengthMm > 0f) {
