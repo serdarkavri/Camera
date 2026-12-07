@@ -91,7 +91,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz9D"
+        private const val TAG = "M3eHardwareFaz9E"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -655,6 +655,41 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }, ContextCompat.getMainExecutor(this))
     }
 
+
+    private data class FaceDetectSupport(
+        val faceDetectMode: Int,
+        val supportsFacePriorityScene: Boolean
+    )
+
+    private fun queryFaceDetectSupport(): FaceDetectSupport {
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            val targetId = boundPhysicalCameraId ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
+            } ?: return FaceDetectSupport(CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF, false)
+
+            val chars = cm.getCameraCharacteristics(targetId)
+            val fdModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+            val bestFd = when {
+                fdModes?.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL) == true ->
+                    CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL
+                fdModes?.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE) == true ->
+                    CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE
+                else -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+            }
+            val sceneModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+            val supportsFaceScene = sceneModes?.contains(CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY) == true
+            FaceDetectSupport(bestFd, supportsFaceScene)
+        } catch (_: Exception) {
+            FaceDetectSupport(CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF, false)
+        }
+    }
+
     private fun pickSmoothPreviewFpsRange(): Range<Int>? {
         return try {
             val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -844,6 +879,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         val previewBuilder = Preview.Builder()
         val previewExt = Camera2Interop.Extender(previewBuilder)
 
+        val faceSupport = if (settings.facePriorityAf) {
+            queryFaceDetectSupport()
+        } else {
+            FaceDetectSupport(CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF, false)
+        }
         previewExt.setCaptureRequestOption(
             CaptureRequest.CONTROL_AF_MODE,
             if (isVideoMode) {
@@ -852,6 +892,22 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             }
         )
+        if (faceSupport.faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+                faceSupport.faceDetectMode
+            )
+            if (!isVideoMode && faceSupport.supportsFacePriorityScene) {
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_MODE,
+                    CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_SCENE_MODE,
+                    CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY
+                )
+            }
+        }
         previewExt.setCaptureRequestOption(
             CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
             CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
@@ -1002,6 +1058,22 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     CaptureRequest.CONTROL_AF_MODE,
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 )
+                if (faceSupport.faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+                        faceSupport.faceDetectMode
+                    )
+                    if (faceSupport.supportsFacePriorityScene) {
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_MODE,
+                            CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
+                        )
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_SCENE_MODE,
+                            CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY
+                        )
+                    }
+                }
                 capExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                     CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
@@ -1060,6 +1132,19 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
 
+            if (!isVideoMode && settings.highlightGuardEv && !userManuallyAdjustedEv &&
+                (photoSubMode == PhotoSubMode.PHOTO || photoSubMode == PhotoSubMode.PORTRAIT)
+            ) {
+                camera?.let { cam ->
+                    val exp = cam.cameraInfo.exposureState
+                    if (exp.isExposureCompensationSupported) {
+                        val step = exp.exposureCompensationStep.toFloat().coerceAtLeast(0.05f)
+                        val guardIdx = (-0.20f / step).roundToInt()
+                            .coerceIn(exp.exposureCompensationRange.lower, exp.exposureCompensationRange.upper)
+                        cam.cameraControl.setExposureCompensationIndex(guardIdx)
+                    }
+                }
+            }
             syncHardwareCapabilities()
             if (boundPhysicalCameraId == null) {
                 applyLogicalZoomInstant(selectedZoom)
@@ -1103,7 +1188,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
             selectedZoom >= 1.8f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Füzyon"
             resolutionTier == ResolutionTier.MP_50 && settings.rust50MpNaturalEnabled -> "50MP • Rust Doğal Doku"
-            else -> "Fotoğraf • ${resolutionTier.label} ProVisual"
+            else -> if (settings.proClarityEnabled && resolutionTier == ResolutionTier.MP_12) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • ${resolutionTier.label} ProVisual"
         }
         statusText.text = engineTag
     }
@@ -1435,16 +1520,19 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
-        // Yalnızca özel DR profili (Geniş HDR / Sinematik) veya 50MP Rust Doğal Doku seçiliyse
-        // Rust tek-kare geçişi uygula; varsayılan Doğal 1x 12MP'de 2-akışlı S25 Ultra ProVisual HAL
-        // çıktısını çift JPEG kaybı ve yumuşatma olmadan doğrudan cam gibi kaydet!
-        val runRustCustomDr = (resolutionTier == ResolutionTier.MP_12 && settings.dynamicRangeProfile != RustComputationalBridge.DR_NATURAL)
+        val runProClarity12Mp = (resolutionTier == ResolutionTier.MP_12 && settings.proClarityEnabled)
+        val runRustCustomDr = (resolutionTier == ResolutionTier.MP_12 && !runProClarity12Mp && settings.dynamicRangeProfile != RustComputationalBridge.DR_NATURAL)
         val runRustNatural50Mp = (resolutionTier == ResolutionTier.MP_50 && settings.rust50MpNaturalEnabled)
-        if ((runRustCustomDr || runRustNatural50Mp) && RustComputationalBridge.isNativeReady) {
+
+        if ((runProClarity12Mp || runRustCustomDr || runRustNatural50Mp) && RustComputationalBridge.isNativeReady) {
             isCapturingPhoto = true
             shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
             shutterRing.startProcessingSpin()
-            statusText.text = if (runRustNatural50Mp) "50MP Rust Doğal Doku..." else "Dinamik Aralık İşleniyor..."
+            statusText.text = when {
+                runRustNatural50Mp -> "50MP Rust Doğal Doku..."
+                runProClarity12Mp -> "Pro-Clarity İşleniyor..."
+                else -> "Dinamik Aralık İşleniyor..."
+            }
 
             cap.takePicture(
                 ContextCompat.getMainExecutor(this),
@@ -1458,27 +1546,42 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 val directBuf = ByteBuffer.allocateDirect(w * h * 4)
                                 bmp.copyPixelsToBuffer(directBuf)
                                 directBuf.rewind()
-                                RustComputationalBridge.enhanceDynamicRangeInPlace(
-                                    directBuf,
-                                    w,
-                                    h,
-                                    if (runRustNatural50Mp) 0.65f else 0.52f,
-                                    settings.dynamicRangeProfile,
-                                    settings.antiFlareEnabled
-                                )
+                                if (runProClarity12Mp) {
+                                    RustComputationalBridge.enhanceProClarityInPlace(
+                                        directBuf,
+                                        w,
+                                        h,
+                                        settings.dynamicRangeProfile,
+                                        settings.antiFlareEnabled,
+                                        settings.indoorAwbSkinBalance
+                                    )
+                                } else {
+                                    RustComputationalBridge.enhanceDynamicRangeInPlace(
+                                        directBuf,
+                                        w,
+                                        h,
+                                        if (runRustNatural50Mp) 0.65f else 0.52f,
+                                        settings.dynamicRangeProfile,
+                                        settings.antiFlareEnabled
+                                    )
+                                }
                                 directBuf.rewind()
                                 bmp.copyPixelsFromBuffer(directBuf)
                                 val baos = ByteArrayOutputStream()
-                                bmp.compress(Bitmap.CompressFormat.JPEG, settings.jpegQuality, baos)
+                                val outQuality = if (runProClarity12Mp) max(settings.jpegQuality, 98) else settings.jpegQuality
+                                bmp.compress(Bitmap.CompressFormat.JPEG, outQuality, baos)
                                 bmp.recycle()
                                 val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                                val tag = if (runRustNatural50Mp) "50MP Doğal" else "Fotoğraf HDR"
+                                val tag = when {
+                                    runRustNatural50Mp -> "50MP Doğal"
+                                    runProClarity12Mp -> "Pro-Clarity"
+                                    else -> "Fotoğraf HDR"
+                                }
                                 val fname = if (runRustNatural50Mp) "S25U_50MP_RUST_$ts.jpg" else "S25U_PHOTO_$ts.jpg"
                                 saveJpegBytesToGallery(baos.toByteArray(), fname, tag)
                             } catch (t: Throwable) {
-                                // OOM veya beklenmeyen durumda temiz kurtarma
                                 bmp.recycle()
-                                Log.e(TAG, "Rust DR/50MP isleme hatasi", t)
+                                Log.e(TAG, "Rust Pro-Clarity/50MP isleme hatasi", t)
                                 runOnUiThread {
                                     isCapturingPhoto = false
                                     shutterRing.stopAndHide()
@@ -1742,13 +1845,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                     val directBuf = ByteBuffer.allocateDirect(w * h * 4)
                                     bmp.copyPixelsToBuffer(directBuf)
                                     directBuf.rewind()
-                                    RustComputationalBridge.enhanceDynamicRangeInPlace(
+                                    RustComputationalBridge.enhanceProClarityInPlace(
                                         directBuf,
                                         w,
                                         h,
-                                        0.42f,
                                         settings.dynamicRangeProfile,
-                                        settings.antiFlareEnabled
+                                        settings.antiFlareEnabled,
+                                        settings.indoorAwbSkinBalance
                                     )
                                     directBuf.rewind()
                                     RustComputationalBridge.portraitBokehInPlace(

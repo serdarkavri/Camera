@@ -96,6 +96,24 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("haptic_feedback", true)
         set(v) = prefs.edit().putBoolean("haptic_feedback", v).apply()
 
+
+    // --- 5. Faz 9E Pro-Clarity & Yüz Odak İnce Ayarları ---
+    var proClarityEnabled: Boolean
+        get() = prefs.getBoolean("pro_clarity", true)
+        set(v) = prefs.edit().putBoolean("pro_clarity", v).apply()
+
+    var facePriorityAf: Boolean
+        get() = prefs.getBoolean("face_priority_af", true)
+        set(v) = prefs.edit().putBoolean("face_priority_af", v).apply()
+
+    var highlightGuardEv: Boolean
+        get() = prefs.getBoolean("highlight_guard_ev", true)
+        set(v) = prefs.edit().putBoolean("highlight_guard_ev", v).apply()
+
+    var indoorAwbSkinBalance: Boolean
+        get() = prefs.getBoolean("indoor_awb_skin", true)
+        set(v) = prefs.edit().putBoolean("indoor_awb_skin", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {

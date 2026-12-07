@@ -2,7 +2,8 @@ use crate::pipeline::analyzer::analyze_yuv_preview;
 use crate::pipeline::night::NightSession;
 use crate::pipeline::perf::set_performance_profile;
 use crate::pipeline::portrait::{
-    apply_edge_aware_portrait_bokeh, enhance_dynamic_range_pro, enhance_telephoto_clarity,
+    apply_edge_aware_portrait_bokeh, enhance_dynamic_range_pro, enhance_pro_clarity_in_place,
+    enhance_telephoto_clarity,
 };
 use jni::objects::{JByteBuffer, JClass};
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -298,3 +299,42 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_en
         JNI_FALSE
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_enhanceProClarityInPlace(
+    env: JNIEnv,
+    _class: JClass,
+    rgba_buf: JByteBuffer,
+    width: jint,
+    height: jint,
+    dr_profile: jint,
+    anti_flare: jboolean,
+    awb_skin_balance: jboolean,
+) -> jboolean {
+    if width < 32 || height < 32 {
+        return JNI_FALSE;
+    }
+    let ptr = match env.get_direct_buffer_address(&rgba_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&rgba_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    if enhance_pro_clarity_in_place(
+        slice,
+        width as usize,
+        height as usize,
+        dr_profile,
+        anti_flare != 0,
+        awb_skin_balance != 0,
+    ) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+

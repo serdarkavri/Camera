@@ -94,4 +94,13 @@ object RustComputationalBridge {
         drProfile: Int,
         antiFlare: Boolean
     ): Boolean
+
+    external fun enhanceProClarityInPlace(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        drProfile: Int,
+        antiFlare: Boolean,
+        awbSkinBalance: Boolean
+    ): Boolean
 }

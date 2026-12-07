@@ -272,6 +272,32 @@ object M3eSettingsSheet {
         ) { settings.dynamicRangeProfile = it }
 
         addToggleRow(
+            title = "Pro-Clarity (Siyah Nokta & 3D Netlik)",
+            subtitle = "Sıfır bulanıklıkla siyah derinliği, yumuşak parlama omuzu ve %98 kayıt",
+            initial = settings.proClarityEnabled
+        ) { settings.proClarityEnabled = it }
+
+        addToggleRow(
+            title = "Yüz / Göz Öncelikli Odak (Face AF)",
+            subtitle = "Donanım yüz algılama ile odağı el/telefon yerine yüz ve gözlere kilitler",
+            initial = settings.facePriorityAf,
+            requiresRebind = true
+        ) { settings.facePriorityAf = it }
+
+        addToggleRow(
+            title = "Parlama Korumalı Pozlama (-0.2 EV)",
+            subtitle = "Tepe ışığı altında alın ve açık renk duvarların patlamasını önler",
+            initial = settings.highlightGuardEv,
+            requiresRebind = true
+        ) { settings.highlightGuardEv = it }
+
+        addToggleRow(
+            title = "İç Mekan AWB & Cilt Kızarıklık Dengesi",
+            subtitle = "Sıcak ampul sarılığını yumuşatır, kulak/boyun kızarıklığını dengeler",
+            initial = settings.indoorAwbSkinBalance
+        ) { settings.indoorAwbSkinBalance = it }
+
+        addToggleRow(
             title = "Anti-Flare (Parlama Bastırma)",
             subtitle = "Sokak lambası ve güçlü ışıkların lens yansıma pusunu temizler",
             initial = settings.antiFlareEnabled
