@@ -114,6 +114,16 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("indoor_awb_skin", true)
         set(v) = prefs.edit().putBoolean("indoor_awb_skin", v).apply()
 
+
+    // --- 6. Faz 15 ProVisual 10-bit Video & Ön Kamera Netlik Ayarları ---
+    var videoHdr10Bit: Boolean
+        get() = prefs.getBoolean("video_hdr_10bit", true)
+        set(v) = prefs.edit().putBoolean("video_hdr_10bit", v).apply()
+
+    var frontVideoEis: Boolean
+        get() = prefs.getBoolean("front_video_eis", false)
+        set(v) = prefs.edit().putBoolean("front_video_eis", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {

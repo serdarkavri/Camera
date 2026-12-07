@@ -421,8 +421,22 @@ object M3eSettingsSheet {
         ) { settings.audioFocusProfile = it }
 
         addToggleRow(
-            title = "Yüksek Video Bit Hızı (48 Mbps)",
-            subtitle = "4K60 için 48Mbps, 4K30 için 34Mbps; kapalıysa pil/alan tasarrufu",
+            title = "10-bit HDR Video (HLG)",
+            subtitle = "Samsung ProVisual 10-bit HDR: ters ışıkta kapı patlamasını ve renk kaymasını önler",
+            initial = settings.videoHdr10Bit,
+            requiresRebind = true
+        ) { settings.videoHdr10Bit = it }
+
+        addToggleRow(
+            title = "Ön Kamera Video EIS (Kırpmalı)",
+            subtitle = "Kapalıyken ön kamera tam sensör okur; düşük ışıkta çok daha keskin ve temiz çıkar",
+            initial = settings.frontVideoEis,
+            requiresRebind = true
+        ) { settings.frontVideoEis = it }
+
+        addToggleRow(
+            title = "Yüksek Video Bit Hızı (60 Mbps)",
+            subtitle = "4K60 için 60Mbps, 4K30 için 44Mbps; karanlık duvar ve siyah geçişlerde sıfır bloklanma",
             initial = settings.videoHighBitrate,
             requiresRebind = true
         ) { settings.videoHighBitrate = it }

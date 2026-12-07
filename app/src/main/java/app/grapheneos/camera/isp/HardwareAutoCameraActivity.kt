@@ -55,7 +55,9 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraState
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -98,7 +100,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz14"
+        private const val TAG = "M3eHardwareFaz15"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -218,6 +220,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     private var selectedZoom: Float = 1.0f
     private var selectedFps: Int = 30
     private var use4kVideo: Boolean = true
+    private var activeVideoIsHdr10: Boolean = false
     private var frontMirrorEnabled: Boolean = false
     private var isProDrawerOpen: Boolean = false
     private var isRecording: Boolean = false
@@ -294,9 +297,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             val proToolsOn = settings.hasActiveVisualProTools()
             val delayMs = if (proToolsOn) 180L else 500L
 
-            if (!isVideoMode && !isCapturingPhoto && !isPixelCopyInFlight &&
+            val shouldSample = !isCapturingPhoto && !isPixelCopyInFlight &&
+                (!isRecording || proToolsOn) &&
                 RustComputationalBridge.isNativeReady && previewView.width > 0 && previewView.height > 0
-            ) {
+            if (shouldSample) {
                 val child = previewView.getChildAt(0)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && child is SurfaceView && child.holder.surface.isValid) {
                     isPixelCopyInFlight = true
@@ -649,10 +653,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             if (lowLight) {
                 stabilityPill.visibility = View.VISIBLE
                 stabilityDot.background = M3eTheme.circle(this, M3eTheme.RAW_ACCENT)
-                stabilityText.text = if (highFlare && settings.antiFlareEnabled) {
-                    "Düşük Işık • Video NR + Parlama Koruması"
+                stabilityText.text = if (activeVideoIsHdr10) {
+                    "Düşük Işık • 10-bit HDR + Oto-FPS Aktif"
                 } else {
-                    "Düşük Işık • Video Gürültü Koruması Aktif"
+                    "Düşük Işık • ProVisual Oto-FPS Aktif"
                 }
             } else {
                 stabilityPill.visibility = View.GONE
@@ -679,63 +683,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun applyLiveVideoLowLightTuning(lowLight: Boolean, highFlare: Boolean) {
-        if (!isVideoMode || !settings.autoLowLightProtection) return
-        val cam = camera ?: return
-        if (lowLight == lastVideoTuningLowLight && highFlare == lastVideoTuningHighFlare) return
+        // FAZ 15: Samsung ProVisual 2-akışlı Video HAL kendi donanım temporal 3DNR,
+        // 10-bit HLG HDR ve doğal AWB motorunu çalıştırır. EDGE_MODE_FAST veya
+        // NOISE_REDUCTION_HIGH_QUALITY zorlaması suluboya/detay kaybına yol açtığı için kaldırıldı.
         lastVideoTuningLowLight = lowLight
         lastVideoTuningHighFlare = highFlare
-
-        try {
-            val c2Ctrl = Camera2CameraControl.from(cam.cameraControl)
-            val opts = CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                    Range(selectedFps, selectedFps)
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.NOISE_REDUCTION_MODE,
-                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.HOT_PIXEL_MODE,
-                    CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.SHADING_MODE,
-                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.EDGE_MODE,
-                    if (lowLight) CaptureRequest.EDGE_MODE_FAST else CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.TONEMAP_MODE,
-                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
-                )
-                .build()
-            c2Ctrl.setCaptureRequestOptions(opts)
-
-            if (!userManuallyAdjustedEv && settings.antiFlareEnabled) {
-                val expState = cam.cameraInfo.exposureState
-                if (expState.isExposureCompensationSupported) {
-                    val step = expState.exposureCompensationStep.toFloat().coerceAtLeast(0.05f)
-                    val targetEv = if (lowLight && highFlare) -0.3f else 0.0f
-                    val idx = (targetEv / step).roundToInt()
-                        .coerceIn(expState.exposureCompensationRange.lower, expState.exposureCompensationRange.upper)
-                    cam.cameraControl.setExposureCompensationIndex(idx)
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Canli video NR/Anti-Flare ayari atlandi", e)
-        }
     }
 
     private fun applyInitialModeFromIntent() {
@@ -894,6 +846,81 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             null
         } catch (_: Exception) {
             null
+        }
+    }
+
+
+    /**
+     * Akıllı Düşük Işık Video FPS Aralığı (Samsung Stok Oto-FPS Mimarisi):
+     * - 30 FPS'te karanlık odada ISO'yu yarıya düşürmek için 20..30 veya 24..30 aralığını seçer (10fps smear yapmaz!).
+     * - 60 FPS'te loş odada 30..60 aralığı ile iki kat ışık toplar, aydınlıkta 60fps akıcı kalır.
+     * - Oto Düşük Işık Koruması kapalıysa sabit FPS kilidi (selectedFps..selectedFps) uygular.
+     */
+    private fun pickAdaptiveVideoFpsRange(targetFps: Int): Range<Int> {
+        if (!settings.autoLowLightProtection || targetFps <= 24) {
+            return Range(targetFps, targetFps)
+        }
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            for (id in cm.cameraIdList) {
+                val chars = cm.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) != targetFacing) continue
+                val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: continue
+                if (targetFps == 30) {
+                    ranges.firstOrNull { it.lower in 20..24 && it.upper == 30 }?.let { return it }
+                    ranges.firstOrNull { it.lower in 15..19 && it.upper == 30 }?.let { return it }
+                    ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
+                } else if (targetFps >= 60) {
+                    ranges.firstOrNull { it.lower == 30 && it.upper == 60 }?.let { return it }
+                    ranges.firstOrNull { it.lower in 24..30 && it.upper == 60 }?.let { return it }
+                    ranges.firstOrNull { it.lower == 60 && it.upper == 60 }?.let { return it }
+                }
+                break
+            }
+            Range(targetFps, targetFps)
+        } catch (_: Exception) {
+            Range(targetFps, targetFps)
+        }
+    }
+
+    private fun resolveTargetCameraInfo(provider: ProcessCameraProvider): CameraInfo? {
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            provider.availableCameraInfos.firstOrNull { info ->
+                val camId = Camera2CameraInfo.from(info).cameraId
+                val chars = cm.getCameraCharacteristics(camId)
+                chars.get(CameraCharacteristics.LENS_FACING) == targetFacing
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun supportsVideoHlg10Bit(provider: ProcessCameraProvider): Boolean {
+        if (!settings.videoHdr10Bit || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return try {
+            val camInfo = resolveTargetCameraInfo(provider) ?: return false
+            val previewSupports = camInfo
+                .querySupportedDynamicRanges(setOf(DynamicRange.HLG_10_BIT))
+                .contains(DynamicRange.HLG_10_BIT)
+            if (!previewSupports) return false
+            val videoCaps = Recorder.getVideoCapabilities(camInfo)
+            val videoSupports = videoCaps.supportedDynamicRanges.contains(DynamicRange.HLG_10_BIT) &&
+                videoCaps.getSupportedQualities(DynamicRange.HLG_10_BIT).isNotEmpty()
+            videoSupports
+        } catch (e: Exception) {
+            Log.w(TAG, "HLG 10-bit yetenek kontrolü atlandı", e)
+            false
         }
     }
 
@@ -1110,47 +1137,32 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             )
         }
+        val videoFpsRange = if (isVideoMode) pickAdaptiveVideoFpsRange(selectedFps) else Range(selectedFps, selectedFps)
+        val wantVideoHdr10 = isVideoMode && supportsVideoHlg10Bit(provider)
+
         if (isVideoMode) {
+            // FAZ 15: Samsung ProVisual Video HAL'ın kendi temporal 3DNR, doğal AWB ve 10-bit HDR
+            // renk matrisini bozan NOISE_REDUCTION / EDGE_MODE / SHADING / TONEMAP zorlamaları kaldırıldı!
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.CONTROL_MODE,
+                CaptureRequest.CONTROL_MODE_AUTO
+            )
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AWB_MODE,
+                CaptureRequest.CONTROL_AWB_MODE_AUTO
+            )
+            previewExt.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+            )
             previewExt.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                Range(selectedFps, selectedFps)
+                videoFpsRange
             )
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.NOISE_REDUCTION_MODE,
-                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            )
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.HOT_PIXEL_MODE,
-                CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
-            )
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.SHADING_MODE,
-                CaptureRequest.SHADING_MODE_HIGH_QUALITY
-            )
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
-            )
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.EDGE_MODE,
-                CaptureRequest.EDGE_MODE_HIGH_QUALITY
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.DISTORTION_CORRECTION_MODE,
-                    CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
-                )
-            }
-            if (settings.videoSuperSteady) {
-                val stabMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-                } else {
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                }
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    stabMode
-                )
+            if (wantVideoHdr10) {
+                previewBuilder.setDynamicRange(DynamicRange.HLG_10_BIT)
+            } else {
+                previewBuilder.setDynamicRange(DynamicRange.SDR)
             }
         } else if (photoSubMode != PhotoSubMode.NIGHT) {
             pickSmoothPreviewFpsRange()?.let { fpsRange ->
@@ -1172,6 +1184,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
             if (isVideoMode) {
                 imageCapture = null
+                imageAnalysis = null
                 val qualities = if (use4kVideo) {
                     listOf(Quality.UHD, Quality.FHD, Quality.HD)
                 } else {
@@ -1179,17 +1192,17 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
                 val targetBitrate = if (settings.videoHighBitrate) {
                     when {
-                        use4kVideo && selectedFps >= 60 -> 48_000_000
-                        use4kVideo -> 34_000_000
-                        selectedFps >= 60 -> 22_000_000
-                        else -> 16_000_000
+                        use4kVideo && selectedFps >= 60 -> 60_000_000
+                        use4kVideo -> 44_000_000
+                        selectedFps >= 60 -> 26_000_000
+                        else -> 18_000_000
                     }
                 } else {
                     when {
-                        use4kVideo && selectedFps >= 60 -> 28_000_000
-                        use4kVideo -> 22_000_000
-                        selectedFps >= 60 -> 14_000_000
-                        else -> 10_000_000
+                        use4kVideo && selectedFps >= 60 -> 34_000_000
+                        use4kVideo -> 26_000_000
+                        selectedFps >= 60 -> 16_000_000
+                        else -> 12_000_000
                     }
                 }
                 val recorder = Recorder.Builder()
@@ -1203,23 +1216,52 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     MirrorMode.MIRROR_MODE_OFF
                 }
 
-                videoCapture = VideoCapture.Builder(recorder)
-                    .setVideoStabilizationEnabled(settings.videoSuperSteady)
-                    .setMirrorMode(mirrorSetting)
-                    .setTargetFrameRate(Range(selectedFps, selectedFps))
-                    .setTargetRotation(targetRot)
-                    .build()
+                // Ön kamerada kırpma/düşük ışık yumuşaması yapmamak için EIS ayrı kontrol edilir;
+                // arka kamerada optik OIS daima açık kalır, EIS ayara bağlıdır.
+                val enableVideoEis = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                    settings.frontVideoEis
+                } else {
+                    settings.videoSuperSteady
+                }
 
-                val analyzer = buildLowLightAnalyzer()
-                imageAnalysis = analyzer
+                fun buildVideoCaptureFor(dr: DynamicRange): VideoCapture<Recorder> {
+                    return VideoCapture.Builder(recorder)
+                        .setDynamicRange(dr)
+                        .setVideoStabilizationEnabled(enableVideoEis)
+                        .setMirrorMode(mirrorSetting)
+                        .setTargetFrameRate(videoFpsRange)
+                        .setTargetRotation(targetRot)
+                        .build()
+                }
 
-                camera = try {
-                    provider.bindToLifecycle(this, finalSelector, preview, videoCapture, analyzer)
-                } catch (_: Exception) {
-                    imageAnalysis = null
-                    provider.bindToLifecycle(this, finalSelector, preview, videoCapture)
+                // KRİTİK (FAZ 15): Video modunda DAİMA SAF 2-AKIŞ (Preview + VideoCapture) bağlanır!
+                // 3. ImageAnalysis akışı bağlanmadığı için Samsung ProVisual HAL tam 10-bit HDR + 3DNR çalışır!
+                if (wantVideoHdr10) {
+                    try {
+                        val hdrVc = buildVideoCaptureFor(DynamicRange.HLG_10_BIT)
+                        videoCapture = hdrVc
+                        camera = provider.bindToLifecycle(this, finalSelector, preview, hdrVc)
+                        activeVideoIsHdr10 = true
+                    } catch (hdrErr: Exception) {
+                        Log.w(TAG, "10-bit HLG Video bağlanamadı, SDR'ye düşülüyor", hdrErr)
+                        provider.unbindAll()
+                        val sdrPreview = Preview.Builder()
+                            .setResolutionSelector(previewResSelector)
+                            .setDynamicRange(DynamicRange.SDR)
+                            .build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                        val sdrVc = buildVideoCaptureFor(DynamicRange.SDR)
+                        videoCapture = sdrVc
+                        camera = provider.bindToLifecycle(this, finalSelector, sdrPreview, sdrVc)
+                        activeVideoIsHdr10 = false
+                    }
+                } else {
+                    val sdrVc = buildVideoCaptureFor(DynamicRange.SDR)
+                    videoCapture = sdrVc
+                    camera = provider.bindToLifecycle(this, finalSelector, preview, sdrVc)
+                    activeVideoIsHdr10 = false
                 }
             } else {
+                activeVideoIsHdr10 = false
                 videoCapture = null
                 val capMode = if (photoSubMode == PhotoSubMode.NIGHT || photoSubMode == PhotoSubMode.HDR) {
                     ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
@@ -1382,7 +1424,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
 
         val engineTag = when {
-            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps • 360° • ${audioFocusProfile.shortLabel}"
+            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps${if (activeVideoIsHdr10) " HDR10" else ""} • ${audioFocusProfile.shortLabel}"
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
