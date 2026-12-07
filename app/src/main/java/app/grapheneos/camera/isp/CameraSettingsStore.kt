@@ -6,11 +6,22 @@ import android.content.SharedPreferences
 /**
  * Tüm profesyonel kamera, vizör, Samsung ProVisual HAL / Rust ISP ve
  * Snapdragon 8 Elite (SM8750-AC) performans tercihlerini kalıcı saklar.
+ * Faz 16: Kusursuz doğal netlik varsayılanları + tek seferlik temiz profil geçişi.
  */
 class CameraSettingsStore(context: Context) {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("m3e_camera_pro_settings", Context.MODE_PRIVATE)
+
+    init {
+        // Faz 16 kurulduğunda eski üst üste binen bozuk ayarları tek seferlik kusursuz varsayılanlara geçir
+        if (prefs.getInt("settings_schema_version", 0) < 16) {
+            prefs.edit()
+                .clear()
+                .putInt("settings_schema_version", 16)
+                .apply()
+        }
+    }
 
     // --- 1. Görüntü, Renk & HAL / Rust İş Birliği ---
     var halEngineMode: Int
@@ -18,11 +29,11 @@ class CameraSettingsStore(context: Context) {
         set(v) = prefs.edit().putInt("hal_engine_mode", v.coerceIn(0, 1)).apply()
 
     var dynamicRangeProfile: Int
-        get() = prefs.getInt("dr_profile", RustComputationalBridge.DR_NATURAL) // 0=Doğal, 1=Geniş HDR, 2=Sinematik
+        get() = prefs.getInt("dr_profile", RustComputationalBridge.DR_NATURAL) // 0=Doğal (Varsayılan), 1=Geniş HDR, 2=Sinematik
         set(v) = prefs.edit().putInt("dr_profile", v.coerceIn(0, 2)).apply()
 
     var antiFlareEnabled: Boolean
-        get() = prefs.getBoolean("anti_flare", true)
+        get() = prefs.getBoolean("anti_flare", false) // Varsayılan KAPALI (gündüz pencere önü saç pusunu önler)
         set(v) = prefs.edit().putBoolean("anti_flare", v).apply()
 
     var rust50MpNaturalEnabled: Boolean
@@ -30,7 +41,7 @@ class CameraSettingsStore(context: Context) {
         set(v) = prefs.edit().putBoolean("rust_50mp_natural", v).apply()
 
     var jpegQuality: Int
-        get() = prefs.getInt("jpeg_quality", 96) // 92, 96, 98
+        get() = prefs.getInt("jpeg_quality", 98) // 92, 96, 98 (Varsayılan: %98 en yüksek detay)
         set(v) = prefs.edit().putInt("jpeg_quality", v.coerceIn(85, 100)).apply()
 
     var stripExifPrivacy: Boolean
@@ -96,24 +107,22 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("haptic_feedback", true)
         set(v) = prefs.edit().putBoolean("haptic_feedback", v).apply()
 
-
-    // --- 5. Faz 9E Pro-Clarity & Yüz Odak İnce Ayarları ---
+    // --- 5. Pro-Clarity & Yüz Odak İnce Ayarları (Kusursuz Doğal Varsayılanlar) ---
     var proClarityEnabled: Boolean
-        get() = prefs.getBoolean("pro_clarity", true)
+        get() = prefs.getBoolean("pro_clarity", false) // Varsayılan KAPALI: 1x'te saf 2-akış ProVisual HAL sıfır çift-JPEG!
         set(v) = prefs.edit().putBoolean("pro_clarity", v).apply()
 
     var facePriorityAf: Boolean
-        get() = prefs.getBoolean("face_priority_af", true)
+        get() = prefs.getBoolean("face_priority_af", true) // Varsayılan AÇIK: ön ve arka kamerada göz/yüz netliği
         set(v) = prefs.edit().putBoolean("face_priority_af", v).apply()
 
     var highlightGuardEv: Boolean
-        get() = prefs.getBoolean("highlight_guard_ev", true)
+        get() = prefs.getBoolean("highlight_guard_ev", false) // Varsayılan KAPALI: yüzü karartıp detay kaybı yapmaz
         set(v) = prefs.edit().putBoolean("highlight_guard_ev", v).apply()
 
     var indoorAwbSkinBalance: Boolean
-        get() = prefs.getBoolean("indoor_awb_skin", true)
+        get() = prefs.getBoolean("indoor_awb_skin", false) // Varsayılan KAPALI: gün ışığı renk doğruluğunu korur
         set(v) = prefs.edit().putBoolean("indoor_awb_skin", v).apply()
-
 
     // --- 6. Faz 15 ProVisual 10-bit Video & Ön Kamera Netlik Ayarları ---
     var videoHdr10Bit: Boolean
@@ -127,6 +136,9 @@ class CameraSettingsStore(context: Context) {
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
-        prefs.edit().clear().apply()
+        prefs.edit()
+            .clear()
+            .putInt("settings_schema_version", 16)
+            .apply()
     }
 }

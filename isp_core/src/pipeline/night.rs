@@ -25,7 +25,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 #[inline(always)]
 fn skin_prob_ycbcr(cb: f32, cr: f32) -> f32 {
-    // cb, cr yaklaşık [-128..128] ölçeğinde
     let d_cb = (cb - (-14.0)) / 18.0;
     let d_cr = (cr - 22.0) / 20.0;
     fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.80).clamp(0.0, 1.0)
@@ -62,6 +61,49 @@ fn box_blur_2d(src: &[f32], w: usize, h: usize, radius: isize, passes: usize) ->
         });
     }
     cur
+}
+
+#[inline(always)]
+fn sample_linear_bilinear(rgb: &[u8], w: usize, h: usize, fx: f32, fy: f32, s2l: &[f32; 256]) -> (f32, f32, f32, f32) {
+    let cx = fx.clamp(0.0, (w - 1) as f32);
+    let cy = fy.clamp(0.0, (h - 1) as f32);
+    let x0 = (cx.floor() as usize).min(w - 1);
+    let y0 = (cy.floor() as usize).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let i00 = (y0 * w + x0) * 3;
+    let i10 = (y0 * w + x1) * 3;
+    let i01 = (y1 * w + x0) * 3;
+    let i11 = (y1 * w + x1) * 3;
+
+    let lr = s2l[rgb[i00] as usize] * w00
+        + s2l[rgb[i10] as usize] * w10
+        + s2l[rgb[i01] as usize] * w01
+        + s2l[rgb[i11] as usize] * w11;
+    let lg = s2l[rgb[i00 + 1] as usize] * w00
+        + s2l[rgb[i10 + 1] as usize] * w10
+        + s2l[rgb[i01 + 1] as usize] * w01
+        + s2l[rgb[i11 + 1] as usize] * w11;
+    let lb = s2l[rgb[i00 + 2] as usize] * w00
+        + s2l[rgb[i10 + 2] as usize] * w10
+        + s2l[rgb[i01 + 2] as usize] * w01
+        + s2l[rgb[i11 + 2] as usize] * w11;
+
+    let max_u8 = rgb[i00].max(rgb[i00 + 1]).max(rgb[i00 + 2])
+        .max(rgb[i10].max(rgb[i10 + 1]).max(rgb[i10 + 2]))
+        .max(rgb[i01].max(rgb[i01 + 1]).max(rgb[i01 + 2]))
+        .max(rgb[i11].max(rgb[i11 + 1]).max(rgb[i11 + 2])) as f32
+        / 255.0;
+
+    (lr, lg, lb, max_u8)
 }
 
 impl NightSession {
@@ -169,8 +211,6 @@ impl NightSession {
         true
     }
 
-    /// İki kare arasındaki GERÇEK lineer pozlama oranını (ref / cur) doğrudan orta ton piksellerinden ölçer.
-    /// Samsung HAL'ın AE gecikmesini %100 telafi eder; asla yanlış EV çarpımı ile beyaz/siyah leke oluşturmaz!
     fn estimate_empirical_linear_gain(ref_f: &NightFrame, cur_f: &NightFrame) -> f32 {
         let s2l = srgb_to_linear_lut();
         let len = ref_f.luma_q.len().min(cur_f.luma_q.len());
@@ -182,7 +222,7 @@ impl NightSession {
         while i < len {
             let rv = ref_f.luma_q[i];
             let cv = cur_f.luma_q[i];
-            if rv >= 28 && rv <= 215 && cv >= 28 && cv <= 215 {
+            if rv >= 32 && rv <= 205 && cv >= 22 && cv <= 205 {
                 ref_sum += s2l[rv as usize] as f64;
                 cur_sum += s2l[cv as usize] as f64;
                 cnt += 1;
@@ -191,23 +231,21 @@ impl NightSession {
         }
 
         if cnt > 120 && cur_sum > 1e-4 {
-            ((ref_sum / cur_sum) as f32).clamp(0.22, 5.50)
+            ((ref_sum / cur_sum) as f32).clamp(0.28, 4.50)
         } else {
             1.0
         }
     }
 
-    /// Ortalama parlaklık eşitlemeli piramit küresel hizalama (±48px tam çözünürlük)
     fn estimate_global_shift(ref_f: &NightFrame, cur_f: &NightFrame) -> (i32, i32) {
         let qw = ref_f.q_w;
         let qh = ref_f.q_h;
-        let max_q_shift = 12i32;
+        let max_q_shift = 10i32;
         let margin = (max_q_shift as usize) + 4;
         if qw <= margin * 2 + 4 || qh <= margin * 2 + 4 {
             return (0, 0);
         }
 
-        // Piramit düzeyinde basit sRGB ölçekleme oranı (farklı pozlamalarda hizalama şaşmasın)
         let mut r_mean = 0u64;
         let mut c_mean = 0u64;
         let mut m_cnt = 0u64;
@@ -285,6 +323,9 @@ impl NightSession {
         (best_dx * 4, best_dy * 4)
     }
 
+    /// Faz 16 Düzenlileştirilmiş (Regularized) Karo Hizalama:
+    /// - Küresel kaymadan maksimum ±3 piksel sapmaya izin verir + güçlü L1 cezası uygular.
+    /// - Düz duvar, boyun ve yaka üzerinde rastgele karo kaymasını ve hayalet lekesini %100 önler!
     fn estimate_tile_grid(
         ref_f: &NightFrame,
         cur_f: &NightFrame,
@@ -294,13 +335,13 @@ impl NightSession {
         global_dy: i32,
         empirical_gain: f32,
         tile_size: usize,
-    ) -> (usize, usize, Vec<(i32, i32)>) {
+    ) -> (usize, usize, Vec<(f32, f32)>) {
         let cols = (width + tile_size - 1) / tile_size;
         let rows = (height + tile_size - 1) / tile_size;
-        let mut shifts = vec![(global_dx, global_dy); cols * rows];
+        let mut raw_shifts = vec![(global_dx, global_dy); cols * rows];
         let s2l = srgb_to_linear_lut();
 
-        shifts
+        raw_shifts
             .par_chunks_mut(cols)
             .enumerate()
             .for_each(|(ty, row_shifts)| {
@@ -312,55 +353,49 @@ impl NightSession {
 
                     let mut best_dx = global_dx;
                     let mut best_dy = global_dy;
-                    let mut best_sad = f32::MAX;
+                    let mut best_cost = f32::MAX;
 
-                    for step in [2i32, 1i32] {
-                        let center_x = best_dx;
-                        let center_y = best_dy;
-                        let radius = if step == 2 { 6 } else { 1 };
-                        let mut oy = -radius;
-                        while oy <= radius {
-                            let mut ox = -radius;
-                            while ox <= radius {
-                                let cdx = center_x + ox;
-                                let cdy = center_y + oy;
-                                let mut sad = 0.0f32;
-                                let mut samples = 0u32;
+                    // Küresel kayma çevresinde sıkı ±3 px arama (bozuk kayma sınırı)
+                    for oy in -3i32..=3i32 {
+                        for ox in -3i32..=3i32 {
+                            let cdx = global_dx + ox;
+                            let cdy = global_dy + oy;
+                            let mut sad = 0.0f32;
+                            let mut samples = 0u32;
 
-                                let mut y = y_start + 4;
-                                while y + 4 < y_end {
-                                    let cy = y as i32 + cdy;
-                                    if cy >= 0 && (cy as usize) < height {
-                                        let r_off = y * width * 3;
-                                        let c_off = (cy as usize) * width * 3;
-                                        let mut x = x_start + 4;
-                                        while x + 4 < x_end {
-                                            let cx = x as i32 + cdx;
-                                            if cx >= 0 && (cx as usize) < width {
-                                                let ri = r_off + x * 3;
-                                                let ci = c_off + (cx as usize) * 3;
-                                                let rg = s2l[ref_f.rgb[ri + 1] as usize];
-                                                let cg = (s2l[cur_f.rgb[ci + 1] as usize] * empirical_gain).min(1.0);
-                                                sad += (rg - cg).abs();
-                                                samples += 1;
-                                            }
-                                            x += 4;
+                            let mut y = y_start + 4;
+                            while y + 4 < y_end {
+                                let cy = y as i32 + cdy;
+                                if cy >= 0 && (cy as usize) < height {
+                                    let r_off = y * width * 3;
+                                    let c_off = (cy as usize) * width * 3;
+                                    let mut x = x_start + 4;
+                                    while x + 4 < x_end {
+                                        let cx = x as i32 + cdx;
+                                        if cx >= 0 && (cx as usize) < width {
+                                            let ri = r_off + x * 3;
+                                            let ci = c_off + (cx as usize) * 3;
+                                            let rg = s2l[ref_f.rgb[ri + 1] as usize];
+                                            let cg = (s2l[cur_f.rgb[ci + 1] as usize] * empirical_gain).min(1.0);
+                                            sad += (rg - cg).abs();
+                                            samples += 1;
                                         }
-                                    }
-                                    y += 4;
-                                }
-
-                                if samples > 16 {
-                                    let norm = sad / samples as f32;
-                                    if norm < best_sad {
-                                        best_sad = norm;
-                                        best_dx = cdx;
-                                        best_dy = cdy;
+                                        x += 4;
                                     }
                                 }
-                                ox += step;
+                                y += 4;
                             }
-                            oy += step;
+
+                            if samples > 16 {
+                                // Güçlü düzenlileştirme: düz bölgeler (cilt/duvar/boyun) küresel kaymaya kilitli kalır!
+                                let reg = (ox.abs() + oy.abs()) as f32 * 0.0085;
+                                let cost = (sad / samples as f32) + reg;
+                                if cost < best_cost {
+                                    best_cost = cost;
+                                    best_dx = cdx;
+                                    best_dy = cdy;
+                                }
+                            }
                         }
                     }
 
@@ -368,15 +403,37 @@ impl NightSession {
                 }
             });
 
-        (cols, rows, shifts)
+        // 3x3 uzamsal kayma yumuşatma -> komşu karolar arasında ani yırtılma ve yaka lekesi ASLA oluşmaz!
+        let mut smooth_shifts = vec![(global_dx as f32, global_dy as f32); cols * rows];
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let mut sx = 0.0f32;
+                let mut sy = 0.0f32;
+                let mut sw = 0.0f32;
+                for oy in -1isize..=1isize {
+                    let ny = (ty as isize + oy).clamp(0, (rows - 1) as isize) as usize;
+                    for ox in -1isize..=1isize {
+                        let nx = (tx as isize + ox).clamp(0, (cols - 1) as isize) as usize;
+                        let w_k = if ox == 0 && oy == 0 { 4.0 } else { 1.0 };
+                        let (dx, dy) = raw_shifts[ny * cols + nx];
+                        sx += dx as f32 * w_k;
+                        sy += dy as f32 * w_k;
+                        sw += w_k;
+                    }
+                }
+                smooth_shifts[ty * cols + tx] = (sx / sw, sy / sw);
+            }
+        }
+
+        (cols, rows, smooth_shifts)
     }
 
-    /// Google HDR+ / Night Sight + Samsung Nightography Hibrit Füzyon Motoru:
+    /// Faz 16 Google HDR+ / Night Sight Kusursuz Füzyon Motoru:
     /// mode:
-    ///   0 = Gece Modu (Arka Kamera — 5-Kare ZSL + Anti-Flare + Geniş Dinamik Aralık)
-    ///   1 = Gündüz/Ters Işık HDR+ (3-Kare Ampirik EV Füzyon)
-    ///   2 = Telefoto Super-Clarity (2-Kare Optik Füzyon)
-    ///   3 = Selfie Gece / Ekran Işığı (3-Kare Cilt Koruyucu + Anti-Posterizasyon)
+    ///   0 = Gece Modu (3-Kare MAXIMIZE_QUALITY -> piksellenmesiz, tertemiz doku)
+    ///   1 = HDR+ (0.0 EV sabit referans + -1.5 EV pürüzsüz parlama kurtarma)
+    ///   2 = 3x/5x Telefoto (2-Kare hızlı netlik füzyonu)
+    ///   3 = Selfie Gece (3-Kare doğal cilt dokusu koruyucu)
     pub fn finalize_to_rgba(&self, out_rgba: &mut [u8], mode: i32) -> bool {
         let w = self.width;
         let h = self.height;
@@ -388,15 +445,26 @@ impl NightSession {
         let s2l = srgb_to_linear_lut();
         let l2s = linear_to_srgb_lut();
 
-        // 1. En keskin + en stabil + 0 EV'ye en yakın referans kareyi seç
+        // 1. Referans kare seçimi:
+        //    HDR modunda (mode 1) KESİNLİKLE 0.0 EV'ye en yakın kare seçilir -> aşırı pozlu (+EV) patlama SIFIR!
         let mut ref_idx = 0usize;
-        let mut best_score = -1.0f32;
-        for (i, f) in self.frames.iter().enumerate() {
-            let ev_pref = 1.0 / (1.0 + f.ev_offset.abs() * 0.85);
-            let score = f.sharpness * (0.40 + 0.60 * f.gyro_stability) * ev_pref;
-            if score > best_score {
-                best_score = score;
-                ref_idx = i;
+        if mode == 1 {
+            let mut best_ev_abs = f32::MAX;
+            for (i, f) in self.frames.iter().enumerate() {
+                if f.ev_offset.abs() < best_ev_abs {
+                    best_ev_abs = f.ev_offset.abs();
+                    ref_idx = i;
+                }
+            }
+        } else {
+            let mut best_score = -1.0f32;
+            for (i, f) in self.frames.iter().enumerate() {
+                let ev_pref = 1.0 / (1.0 + f.ev_offset.abs() * 1.2);
+                let score = f.sharpness * (0.45 + 0.55 * f.gyro_stability) * ev_pref;
+                if score > best_score {
+                    best_score = score;
+                    ref_idx = i;
+                }
             }
         }
 
@@ -404,18 +472,31 @@ impl NightSession {
         let tile_size = 64usize;
 
         get_isp_pool().install(|| {
-            // 2. Lineer HDR birikim tamponları — referans kare 1.0x güvenli taban ile başlar
+            // 2. HDR modu için 1/4 ölçekte pürüzsüz yumuşatılmış parlama maskesi (pencere kenarında tırtıklı piksel SIFIR!)
+            let mw = (w / 4).max(16);
+            let mh = (h / 4).max(16);
+            let smooth_hi_mask = if mode == 1 {
+                let mut raw_hi = vec![0.0f32; mw * mh];
+                raw_hi.par_chunks_mut(mw).enumerate().for_each(|(my, row)| {
+                    let sy = (my * 4).min(h - 1);
+                    let r_off = sy * w * 3;
+                    for mx in 0..mw {
+                        let sx = (mx * 4).min(w - 1);
+                        let i = r_off + sx * 3;
+                        let vmax = ref_frame.rgb[i].max(ref_frame.rgb[i + 1]).max(ref_frame.rgb[i + 2]) as f32 / 255.0;
+                        row[mx] = smoothstep(0.84, 0.98, vmax);
+                    }
+                });
+                Some(box_blur_2d(&raw_hi, mw, mh, 3, 2))
+            } else {
+                None
+            };
+
+            // 3. Lineer birikim tamponları — referans kare güçlü 2.0x tabanla başlar (hareket varsa 100% temiz referans!)
             let mut hdr_r = vec![0.0f32; pixels];
             let mut hdr_g = vec![0.0f32; pixels];
             let mut hdr_b = vec![0.0f32; pixels];
             let mut hdr_w = vec![0.0f32; pixels];
-
-            // Yumuşak Mertens iyi-pozlama ağırlığı (sıfır keskin eşik!)
-            let smooth_well_exposed = |ru: u8, gu: u8, bu: u8| -> f32 {
-                let y = (0.2126 * ru as f32 + 0.7152 * gu as f32 + 0.0722 * bu as f32) / 255.0;
-                let d = (y - 0.48) / 0.34;
-                (0.22 + 0.78 * fast_exp_neg(d * d * 0.5)).clamp(0.22, 1.0)
-            };
 
             hdr_r
                 .par_iter_mut()
@@ -425,34 +506,29 @@ impl NightSession {
                 .enumerate()
                 .for_each(|(i, (((r_o, g_o), b_o), w_o))| {
                     let ri = i * 3;
-                    let ru = ref_frame.rgb[ri];
-                    let gu = ref_frame.rgb[ri + 1];
-                    let bu = ref_frame.rgb[ri + 2];
-                    let base_w = if mode == 1 {
-                        smooth_well_exposed(ru, gu, bu) * 1.45
-                    } else {
-                        1.50
-                    };
-                    *r_o = s2l[ru as usize] * base_w;
-                    *g_o = s2l[gu as usize] * base_w;
-                    *b_o = s2l[bu as usize] * base_w;
+                    let base_w = 2.0f32;
+                    *r_o = s2l[ref_frame.rgb[ri] as usize] * base_w;
+                    *g_o = s2l[ref_frame.rgb[ri + 1] as usize] * base_w;
+                    *b_o = s2l[ref_frame.rgb[ri + 2] as usize] * base_w;
                     *w_o = base_w;
                 });
 
-            // 3. Diğer kareleri ampirik kazanç eşitlemesi + 64x64 karo hizalama + C∞ Cauchy hayalet reddi ile birleştir
+            let mx_scale = (mw - 1) as f32 / (w - 1).max(1) as f32;
+            let my_scale = (mh - 1) as f32 / (h - 1).max(1) as f32;
+
+            // 4. Diğer kareleri düzenli hizalama + alt-piksel bilinear örnekleme + sıkı Cauchy hayalet reddi ile birleştir
             for (idx, cur_frame) in self.frames.iter().enumerate() {
                 if idx == ref_idx {
                     continue;
                 }
-                if cur_frame.sharpness < ref_frame.sharpness * 0.58 && cur_frame.gyro_stability < 0.45 {
+                if cur_frame.sharpness < ref_frame.sharpness * 0.62 && cur_frame.gyro_stability < 0.50 {
                     continue;
                 }
 
-                // Ampirik pozlama oranı: AE gecikmesi olsa bile ASLA yanlış çarpmaz -> SIFIR beyaz/siyah yama!
                 let emp_gain = Self::estimate_empirical_linear_gain(ref_frame, cur_frame);
-                let is_truly_underexposed = mode == 1 && emp_gain > 1.35;
+                let is_truly_underexposed = mode == 1 && emp_gain > 1.30;
                 let (gdx, gdy) = Self::estimate_global_shift(ref_frame, cur_frame);
-                let (t_cols, _t_rows, tile_shifts) = Self::estimate_tile_grid(
+                let (t_cols, t_rows, tile_shifts) = Self::estimate_tile_grid(
                     ref_frame,
                     cur_frame,
                     w,
@@ -463,9 +539,7 @@ impl NightSession {
                     tile_size,
                 );
 
-                let stab_w = 0.50 + 0.50 * cur_frame.gyro_stability;
-
-                let t_rows = (h + tile_size - 1) / tile_size;
+                let stab_w = 0.55 + 0.45 * cur_frame.gyro_stability;
                 let inv_tile = 1.0 / tile_size as f32;
 
                 hdr_r
@@ -475,12 +549,16 @@ impl NightSession {
                     .zip(hdr_w.par_chunks_mut(w))
                     .enumerate()
                     .for_each(|(y, (((r_row, g_row), b_row), w_row))| {
-                        // 64x64 karolar arasında bilinear kayma enterpolasyonu -> sert blok sınırı SIFIR!
                         let ty_f = ((y as f32 * inv_tile) - 0.5).max(0.0);
                         let ty0 = (ty_f.floor() as usize).min(t_rows - 1);
                         let ty1 = (ty0 + 1).min(t_rows - 1);
                         let fy = (ty_f - ty0 as f32).clamp(0.0, 1.0);
                         let ref_off = y * w * 3;
+
+                        let my_f = y as f32 * my_scale;
+                        let my0 = (my_f.floor() as usize).min(mh - 1);
+                        let my1 = (my0 + 1).min(mh - 1);
+                        let mty = my_f - my0 as f32;
 
                         for x in 0..w {
                             let tx_f = ((x as f32 * inv_tile) - 0.5).max(0.0);
@@ -493,48 +571,39 @@ impl NightSession {
                             let (dx01, dy01) = tile_shifts[ty1 * t_cols + tx0];
                             let (dx11, dy11) = tile_shifts[ty1 * t_cols + tx1];
 
-                            let dx = ((dx00 as f32 * (1.0 - fx) + dx10 as f32 * fx) * (1.0 - fy)
-                                + (dx01 as f32 * (1.0 - fx) + dx11 as f32 * fx) * fy)
-                                .round() as i32;
-                            let dy = ((dy00 as f32 * (1.0 - fx) + dy10 as f32 * fx) * (1.0 - fy)
-                                + (dy01 as f32 * (1.0 - fx) + dy11 as f32 * fx) * fy)
-                                .round() as i32;
+                            let dx = (dx00 * (1.0 - fx) + dx10 * fx) * (1.0 - fy)
+                                + (dx01 * (1.0 - fx) + dx11 * fx) * fy;
+                            let dy = (dy00 * (1.0 - fx) + dy10 * fx) * (1.0 - fy)
+                                + (dy01 * (1.0 - fx) + dy11 * fx) * fy;
 
-                            let cy = y as i32 + dy;
-                            let cx = x as i32 + dx;
-                            if cy < 0 || cy >= h as i32 || cx < 0 || cx >= w as i32 {
+                            let cx_f = x as f32 + dx;
+                            let cy_f = y as f32 + dy;
+                            if cy_f < 1.0 || cy_f >= (h - 2) as f32 || cx_f < 1.0 || cx_f >= (w - 2) as f32 {
                                 continue;
                             }
 
-                            // 20px yumuşak kenar geçişi (border feather): üst/sol kenar şeridi ASLA oluşmaz!
-                            let edge_dist = (cx.min((w as i32 - 1) - cx)).min(cy.min((h as i32 - 1) - cy));
-                            let border_w = if edge_dist < 20 {
-                                smoothstep(0.0, 20.0, edge_dist as f32)
+                            // 24px yumuşak kenar geçişi (kenar şeridi sıfır)
+                            let edge_dist = cx_f.min((w - 1) as f32 - cx_f).min(cy_f.min((h - 1) as f32 - cy_f));
+                            let border_w = if edge_dist < 24.0 {
+                                smoothstep(0.0, 24.0, edge_dist)
                             } else {
                                 1.0
                             };
 
                             let ri = ref_off + x * 3;
-                            let ci = ((cy as usize) * w + (cx as usize)) * 3;
+                            let ref_lr = s2l[ref_frame.rgb[ri] as usize];
+                            let ref_lg = s2l[ref_frame.rgb[ri + 1] as usize];
+                            let ref_lb = s2l[ref_frame.rgb[ri + 2] as usize];
 
-                            let rru = ref_frame.rgb[ri];
-                            let rgu = ref_frame.rgb[ri + 1];
-                            let rbu = ref_frame.rgb[ri + 2];
+                            // Alt-piksel bilinear örnekleme -> yüksek kontrast kenarlarında pikselli tırtık SIFIR!
+                            let (raw_cur_r, raw_cur_g, raw_cur_b, cur_max) =
+                                sample_linear_bilinear(&cur_frame.rgb, w, h, cx_f, cy_f, s2l);
 
-                            let cru = cur_frame.rgb[ci];
-                            let cgu = cur_frame.rgb[ci + 1];
-                            let cbu = cur_frame.rgb[ci + 2];
+                            let cur_lr = raw_cur_r * emp_gain;
+                            let cur_lg = raw_cur_g * emp_gain;
+                            let cur_lb = raw_cur_b * emp_gain;
 
-                            let ref_lr = s2l[rru as usize];
-                            let ref_lg = s2l[rgu as usize];
-                            let ref_lb = s2l[rbu as usize];
-
-                            // Ampirik kazançla referans parlaklığına eşlenmiş piksel
-                            let cur_lr = s2l[cru as usize] * emp_gain;
-                            let cur_lg = s2l[cgu as usize] * emp_gain;
-                            let cur_lb = s2l[cbu as usize] * emp_gain;
-
-                            // Sıkı C∞ Cauchy hayalet reddi -> elde hareket eden parmak/saat/saçta çift görüntü YOK!
+                            // Sıkı algısal Cauchy hayalet reddi -> boyun/yaka/kulak/el hareketinde 0% leke!
                             let ref_y = 0.2126 * ref_lr + 0.7152 * ref_lg + 0.0722 * ref_lb;
                             let d_r = (ref_lr.min(1.0) - cur_lr.min(1.0)).abs();
                             let d_g = (ref_lg.min(1.0) - cur_lg.min(1.0)).abs();
@@ -542,27 +611,38 @@ impl NightSession {
                             let diff = d_r + d_g * 1.4 + d_b;
 
                             let sigma = if mode == 1 {
-                                0.040 + 0.10 * ref_y.sqrt()
+                                0.026 + 0.060 * ref_y.sqrt()
                             } else {
-                                0.050 + 0.13 * ref_y.sqrt()
+                                0.032 + 0.075 * ref_y.sqrt()
                             };
                             let u = diff / sigma;
                             let u2 = u * u;
                             let motion_w = 1.0 / (1.0 + u2 * u2);
 
                             let pix_w = if is_truly_underexposed {
-                                // Yalnızca gerçekten patlamaya yakın (ref_max > 0.80) pencere/perde bölgelerinde
-                                // düşük pozlamalı kareden yumuşak parlama kurtarma uygula (normal duvar/cilt korunur!)
-                                let ref_max = rru.max(rgu).max(rbu) as f32 / 255.0;
-                                let cur_max = cru.max(cgu).max(cbu) as f32 / 255.0;
-                                let hi_blend = smoothstep(0.80, 0.97, ref_max) * (1.0 - smoothstep(0.92, 0.99, cur_max));
-                                let exp_w = smooth_well_exposed(cru, cgu, cbu);
-                                stab_w * border_w * (motion_w * exp_w * 0.85 + hi_blend * 4.2)
+                                // Yalnızca pürüzsüz (blur'lu) parlama maskesi içinde -1.5 EV kareden ışık detayı kurtar!
+                                // Maske dışındaki yüz/cilt/kıyafet piksellerine sert sıçrama ASLA yapmaz.
+                                let hi_m = if let Some(ref mask) = smooth_hi_mask {
+                                    let mx_f = x as f32 * mx_scale;
+                                    let mx0 = (mx_f.floor() as usize).min(mw - 1);
+                                    let mx1 = (mx0 + 1).min(mw - 1);
+                                    let mtx = mx_f - mx0 as f32;
+                                    mask[my0 * mw + mx0] * (1.0 - mtx) * (1.0 - mty)
+                                        + mask[my0 * mw + mx1] * mtx * (1.0 - mty)
+                                        + mask[my1 * mw + mx0] * (1.0 - mtx) * mty
+                                        + mask[my1 * mw + mx1] * mtx * mty
+                                } else {
+                                    0.0
+                                };
+                                // İkincil kare kendisi de 255'e patladıysa kurtarma ekleme (mavi/beyaz hale önlenir)
+                                let cur_valid = 1.0 - smoothstep(0.94, 0.995, cur_max);
+                                let hi_w = hi_m * cur_valid * 5.0;
+                                stab_w * border_w * (motion_w * 0.45 + hi_w)
                             } else {
                                 stab_w * border_w * motion_w
                             };
 
-                            if pix_w > 0.004 {
+                            if pix_w > 0.01 {
                                 r_row[x] += cur_lr * pix_w;
                                 g_row[x] += cur_lg * pix_w;
                                 b_row[x] += cur_lb * pix_w;
@@ -572,7 +652,7 @@ impl NightSession {
                     });
             }
 
-            // 4. Normalize lineer RGB tamponu
+            // 5. Normalize lineer RGB tamponu
             let mut lin_rgb = vec![0.0f32; pixels * 3];
             lin_rgb
                 .par_chunks_mut(w * 3)
@@ -588,29 +668,27 @@ impl NightSession {
                     }
                 });
 
-            // 5. Anti-Flare / Veiling Glare Bastırma (Sokak lambalarının lens parlaması ve pusunu temizler)
+            // 6. Gece Modu için nazik Anti-Flare (HDR/Selfie'de kapalı -> gündüz pencere etrafında pus yapmaz!)
             let fw = (w / 16).max(16);
             let fh = (h / 16).max(16);
-            let mut flare_src = vec![0.0f32; fw * fh];
-            flare_src.par_chunks_mut(fw).enumerate().for_each(|(fy, row)| {
-                let sy = (fy * 16).min(h - 1);
-                let row_off = sy * w * 3;
-                for fx in 0..fw {
-                    let sx = (fx * 16).min(w - 1);
-                    let ci = row_off + sx * 3;
-                    let yv = 0.2126 * lin_rgb[ci] + 0.7152 * lin_rgb[ci + 1] + 0.0722 * lin_rgb[ci + 2];
-                    row[fx] = (yv - 0.68).max(0.0);
-                }
-            });
-            let flare_veil = box_blur_2d(&flare_src, fw, fh, 5, 2);
-            let flare_strength = match mode {
-                0 => 0.22f32, // Gece: sokak lambası parlamasını güçlü şekilde temizle
-                1 => 0.14f32, // HDR
-                3 => 0.10f32, // Selfie: arka sokak ışığı pusunu hafifçe temizle
-                _ => 0.12f32,
+            let flare_veil = if mode == 0 {
+                let mut flare_src = vec![0.0f32; fw * fh];
+                flare_src.par_chunks_mut(fw).enumerate().for_each(|(fy, row)| {
+                    let sy = (fy * 16).min(h - 1);
+                    let row_off = sy * w * 3;
+                    for fx in 0..fw {
+                        let sx = (fx * 16).min(w - 1);
+                        let ci = row_off + sx * 3;
+                        let yv = 0.2126 * lin_rgb[ci] + 0.7152 * lin_rgb[ci + 1] + 0.0722 * lin_rgb[ci + 2];
+                        row[fx] = (yv - 0.76).max(0.0);
+                    }
+                });
+                Some(box_blur_2d(&flare_src, fw, fh, 5, 2))
+            } else {
+                None
             };
 
-            // 6. 1/8 ölçekli pürüzsüz yerel aydınlatma haritası (Geniş Dinamik Aralık — halo sıfır)
+            // 7. 1/8 ölçekli yerel aydınlatma haritası + 1:1 doğal orta tonlar + C1 parlama omuzu
             let bw = (w / 8).max(16);
             let bh = (h / 8).max(16);
             let mut base_luma = vec![0.0f32; bw * bh];
@@ -625,14 +703,12 @@ impl NightSession {
             });
             let smooth_luma = box_blur_2d(&base_luma, bw, bh, 5, 2);
 
-            // 7. Mod bazlı 1:1 Doğal Orta-Ton + C1 Sürekli Parlama Omuzu (Sütlü Gri SIFIR!)
-            //    [0.0 .. shoulder_start] arası 1:1 canlı parlaklıkta kalır; yalnızca shoulder_start üzeri
-            //    aşırı parlaklar yumuşakça [shoulder_start .. 0.996] aralığına yatar!
+            // Doğal, temiz, piksellenmesiz parametreler
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = match mode {
-                0 => (0.26f32, 0.62f32, 0.007f32, 0.014f32, 0.34f32), // Gece: temiz gölge + canlı kontrast
-                1 => (0.15f32, 0.62f32, 0.006f32, 0.012f32, 0.22f32), // HDR+: doğal canlı beyaz & cilt, patlamasız pencere
-                3 => (0.14f32, 0.66f32, 0.006f32, 0.010f32, 0.22f32), // Selfie Gece
-                _ => (0.05f32, 0.68f32, 0.009f32, 0.014f32, 0.28f32), // 3x/5x Telefoto: net 3D kontrast
+                0 => (0.20f32, 0.68f32, 0.004f32, 0.012f32, 0.16f32), // Gece: piksellenmesiz temiz doku + doğal siyah
+                1 => (0.08f32, 0.68f32, 0.003f32, 0.010f32, 0.12f32), // HDR+: 1:1 doğal yüz & duvar + patlamasız pencere
+                3 => (0.10f32, 0.70f32, 0.003f32, 0.010f32, 0.12f32), // Selfie Gece: doğal gözenek & sakal
+                _ => (0.04f32, 0.72f32, 0.005f32, 0.012f32, 0.16f32), // 3x/5x Telefoto: net doğal kontrast
             };
             let headroom = 0.996 - shoulder_start;
 
@@ -669,53 +745,42 @@ impl NightSession {
                             + smooth_luma[by1 * bw + bx0] * (1.0 - btx) * bty
                             + smooth_luma[by1 * bw + bx1] * btx * bty;
 
-                        let fx_f = x as f32 * fx_scale;
-                        let fx0 = (fx_f.floor() as usize).min(fw - 1);
-                        let fx1 = (fx0 + 1).min(fw - 1);
-                        let ftx = fx_f - fx0 as f32;
-
-                        let veil = flare_veil[fy0 * fw + fx0] * (1.0 - ftx) * (1.0 - fty)
-                            + flare_veil[fy0 * fw + fx1] * ftx * (1.0 - fty)
-                            + flare_veil[fy1 * fw + fx0] * (1.0 - ftx) * fty
-                            + flare_veil[fy1 * fw + fx1] * ftx * fty;
-
                         let ci = src_off + x * 3;
                         let mut r = lin_rgb[ci];
                         let mut g = lin_rgb[ci + 1];
                         let mut b = lin_rgb[ci + 2];
                         let mut y_val = 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
-                        // Anti-Flare: Lamba çekirdeğinin dışındaki sisli parlamayı temizle
-                        if veil > 0.008 && y_val < 0.72 {
-                            let not_core = 1.0 - smoothstep(0.35, 0.72, y_val);
-                            let sub = (veil * flare_strength * not_core).min(y_val * 0.42);
-                            r = (r - sub).max(0.0);
-                            g = (g - sub).max(0.0);
-                            b = (b - sub).max(0.0);
-                            y_val = (y_val - sub).max(0.0);
+                        if let Some(ref f_map) = flare_veil {
+                            let fx_f = x as f32 * fx_scale;
+                            let fx0 = (fx_f.floor() as usize).min(fw - 1);
+                            let fx1 = (fx0 + 1).min(fw - 1);
+                            let ftx = fx_f - fx0 as f32;
+                            let veil = f_map[fy0 * fw + fx0] * (1.0 - ftx) * (1.0 - fty)
+                                + f_map[fy0 * fw + fx1] * ftx * (1.0 - fty)
+                                + f_map[fy1 * fw + fx0] * (1.0 - ftx) * fty
+                                + f_map[fy1 * fw + fx1] * ftx * fty;
+                            if veil > 0.012 && y_val < 0.65 {
+                                let not_core = 1.0 - smoothstep(0.32, 0.65, y_val);
+                                let sub = (veil * 0.14 * not_core).min(y_val * 0.30);
+                                r = (r - sub).max(0.0);
+                                g = (g - sub).max(0.0);
+                                b = (b - sub).max(0.0);
+                                y_val = (y_val - sub).max(0.0);
+                            }
                         }
 
-                        // Doğal yerel dinamik aralık:
-                        // - Normal aydınlık duvar ve cilt (local_y <= 0.88) ASLA karartılmaz!
-                        // - Yalnızca gerçek HDR aşırı parlaklar (> 0.90) hafifçe dengelenir.
-                        let sky_gate = smoothstep(sky_floor, sky_floor * 3.5 + 0.014, y_val);
-                        let shadow_boost = 1.0 + shadow_lift * (1.0 - smoothstep(0.02, 0.20, local_y)) * sky_gate;
-                        let hi_tame = if local_y > 0.90 {
-                            1.0 - 0.14 * smoothstep(0.90, 2.20, local_y)
-                        } else {
-                            1.0
-                        };
-                        let y_adj = y_val * shadow_boost * hi_tame;
+                        let sky_gate = smoothstep(sky_floor, sky_floor * 3.5 + 0.012, y_val);
+                        let shadow_boost = 1.0 + shadow_lift * (1.0 - smoothstep(0.02, 0.18, local_y)) * sky_gate;
+                        let y_adj = y_val * shadow_boost;
 
-                        // Hafif derin siyah tabanı: koyu siyahları diri tutar
-                        let toe_y = if y_adj < 0.05 {
-                            let blend = 1.0 - smoothstep(0.012, 0.05, y_adj);
+                        let toe_y = if y_adj < 0.04 {
+                            let blend = 1.0 - smoothstep(0.008, 0.04, y_adj);
                             y_adj * (1.0 - blend * (toe_strength / (y_adj + toe_strength)))
                         } else {
                             y_adj
                         };
 
-                        // C1 Sürekli Parlama Omuzu (1:1 doğal orta tonlar + patlamasız HDR pencere/gökyüzü):
                         let mapped_y = if toe_y <= shoulder_start {
                             toe_y
                         } else {
@@ -728,17 +793,15 @@ impl NightSession {
                         let mut mg = g * sc;
                         let mut mb = b * sc;
 
-                        // Yalnızca çok parlak (>0.94) ışık çekirdeklerinde hafif doygunluk yumuşatması
                         let max_c = mr.max(mg).max(mb);
-                        if max_c > 0.94 {
-                            let desat = smoothstep(0.94, 1.55, max_c) * 0.20;
+                        if max_c > 0.96 {
+                            let desat = smoothstep(0.96, 1.60, max_c) * 0.18;
                             let ym = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
                             mr = mr * (1.0 - desat) + ym * desat;
                             mg = mg * (1.0 - desat) + ym * desat;
                             mb = mb * (1.0 - desat) + ym * desat;
                         }
 
-                        // Anti-Posterizasyon: 0.4 LSB mikro-dither (cilt ve gece gökyüzü geçişlerini ipek gibi yapar)
                         let hash = (((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)) >> 13) & 255) as f32 / 255.0 - 0.5;
                         let dither = hash * (1.0 / 640.0);
 
@@ -748,7 +811,10 @@ impl NightSession {
                     }
                 });
 
-            // 8. Cilt Korumalı YCbCr Chroma Temizliği + Doğal Mikro-Netlik -> RGBA_8888
+            // 8. SIFIR-BULANIKLIK Çıkış Aşaması:
+            //    - Luma bulanıklaştırma TÜM modlarda KALDIRILDI -> ince gözenek/sakal/saç %100 korunur!
+            //    - Yalnızca karanlık gölgelerde (<68) kenar-korumalı 3x3 chroma temizliği uygulanır.
+            //    - Gerçek yapısal kenarlara çok nazik, piksellenme yapmayan mikro-netlik verilir.
             out_rgba
                 .par_chunks_mut(w * 4)
                 .enumerate()
@@ -759,7 +825,7 @@ impl NightSession {
                         let g0 = mapped_rgb[ci + 1] as f32;
                         let b0 = mapped_rgb[ci + 2] as f32;
 
-                        if y < 2 || y >= h - 2 || x < 2 || x >= w - 2 {
+                        if y < 1 || y >= h - 1 || x < 1 || x >= w - 1 {
                             out_row[x * 4] = r0 as u8;
                             out_row[x * 4 + 1] = g0 as u8;
                             out_row[x * 4 + 2] = b0 as u8;
@@ -772,87 +838,56 @@ impl NightSession {
                         let cr_c = (r0 - y_c) * 0.6350;
                         let skin_w = skin_prob_ycbcr(cb_c, cr_c);
 
-                        // Kenar-korumalı Chroma temizliği:
-                        // - HDR modunda (mode 1) yalnız karanlık gölgelerde (<76) ve sıkı 3x3 çekirdekle çalışır
-                        //   -> metal saat, parmak ve gömlek sınırlarında ASLA renk taşması oluşmaz!
-                        let (clean_cb, clean_cr) = if mode == 1 && y_c >= 76.0 {
+                        // Yalnızca derin gölgelerde (<68) kenar-korumalı 3x3 chroma temizliği
+                        let (clean_cb, clean_cr) = if y_c >= 68.0 {
                             (cb_c, cr_c)
                         } else {
                             let mut wc_sum = 1.0f32;
                             let mut acc_cb = cb_c;
                             let mut acc_cr = cr_c;
-                            let luma_k = if mode == 1 { 0.14 } else { 0.085 };
-                            for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                            for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                                 let ni = (((y as isize + oy) as usize) * w + ((x as isize + ox) as usize)) * 3;
                                 let nr = mapped_rgb[ni] as f32;
                                 let ng = mapped_rgb[ni + 1] as f32;
                                 let nb = mapped_rgb[ni + 2] as f32;
                                 let ny = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
-                                let dy = (ny - y_c) * luma_k;
+                                let dy = (ny - y_c) * 0.14;
                                 let wc = fast_exp_neg(dy * dy);
                                 acc_cb += (nb - ny) * 0.5389 * wc;
                                 acc_cr += (nr - ny) * 0.6350 * wc;
                                 wc_sum += wc;
                             }
-                            let blend = if mode == 1 { ((76.0 - y_c) / 60.0).clamp(0.0, 1.0) } else { 1.0 };
+                            let blend = ((68.0 - y_c) / 54.0).clamp(0.0, 1.0);
                             (
                                 cb_c * (1.0 - blend) + (acc_cb / wc_sum) * blend,
                                 cr_c * (1.0 - blend) + (acc_cr / wc_sum) * blend,
                             )
                         };
 
-                        // 3x3 Bilateral Luma: HDR modunda (mode 1) ASLA doku bulanıklaştırmaz!
-                        let mut wy_sum = 1.0f32;
-                        let mut acc_y = y_c;
-                        for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                        // Piksellenme yapmayan nazik yapısal kenar netliği (hiçbir pikseli bulandırmaz!)
+                        let mut acc_y = 0.0f32;
+                        for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                             let ni = (((y as isize + oy) as usize) * w + ((x as isize + ox) as usize)) * 3;
-                            let ny = 0.2126 * mapped_rgb[ni] as f32
+                            acc_y += 0.2126 * mapped_rgb[ni] as f32
                                 + 0.7152 * mapped_rgb[ni + 1] as f32
                                 + 0.0722 * mapped_rgb[ni + 2] as f32;
-                            let dy = (ny - y_c) * 0.14;
-                            let wy = fast_exp_neg(dy * dy);
-                            acc_y += ny * wy;
-                            wy_sum += wy;
                         }
-                        let smooth_y = acc_y / wy_sum;
-                        let detail = y_c - smooth_y;
+                        let avg4 = acc_y * 0.25;
+                        let detail = y_c - avg4;
+                        let abs_d = detail.abs();
 
-                        let sharp_y = if mode == 1 {
-                            // HDR+: SIFIR suluboya! İnce cilt/saç/kumaş dokusunu %100 koru, gerçek kenarları nazikçe keskinleştir
-                            if detail.abs() > 3.2 && y_c > 18.0 {
-                                (y_c + (detail * detail_gain).clamp(-10.0, 10.0)).clamp(0.0, 255.0)
-                            } else {
-                                y_c
-                            }
-                        } else if mode == 3 && skin_w > 0.35 {
-                            if detail.abs() > 3.0 {
-                                (y_c + (detail * 0.28).clamp(-12.0, 12.0)).clamp(0.0, 255.0)
-                            } else {
-                                (y_c * 0.88 + smooth_y * 0.12).clamp(0.0, 255.0)
-                            }
-                        } else if mode == 2 {
-                            // 3x/5x Telefoto: yalnız koyu gölgelerde (<78) hafif kumlanma temizliği, üstü 1:1 net!
-                            let abs_d = detail.abs();
-                            if abs_d > 3.4 && y_c > 18.0 {
-                                (y_c + (detail * detail_gain).clamp(-12.0, 12.0)).clamp(0.0, 255.0)
-                            } else if y_c < 78.0 && abs_d < 3.0 {
-                                (y_c * 0.72 + smooth_y * 0.28).clamp(0.0, 255.0)
-                            } else {
-                                y_c
-                            }
-                        } else if detail.abs() > 2.8 && y_c > 14.0 {
-                            (y_c + (detail * detail_gain).clamp(-14.0, 14.0)).clamp(0.0, 255.0)
+                        let sharp_y = if abs_d > 4.0 && abs_d < 24.0 && y_c > 24.0 && y_c < 238.0 {
+                            (y_c + (detail * detail_gain).clamp(-7.0, 7.0)).clamp(0.0, 255.0)
                         } else {
                             y_c
                         };
 
-                        // Canlı & gerçekçi renk doygunluğu
-                        let sat = if sharp_y < 16.0 {
-                            0.94
+                        let sat = if sharp_y < 14.0 {
+                            0.95
                         } else if skin_w > 0.45 {
                             1.00
                         } else {
-                            1.04
+                            1.02
                         };
                         let scb = clean_cb * sat;
                         let scr = clean_cr * sat;

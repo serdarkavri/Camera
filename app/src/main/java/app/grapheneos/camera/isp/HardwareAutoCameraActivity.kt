@@ -100,7 +100,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz15"
+        private const val TAG = "M3eHardwareFaz16"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -667,7 +667,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         if (isBacklitHdrScene && photoSubMode == PhotoSubMode.PHOTO && lensFacing == CameraSelector.LENS_FACING_BACK) {
             stabilityPill.visibility = View.VISIBLE
             stabilityDot.background = M3eTheme.circle(this, M3eTheme.SWITCH_ACTIVE)
-            stabilityText.text = "Ters Işık • Oto HDR+ Hazır"
+            stabilityText.text = "Ters Işık • HDR Modu Önerilir"
         } else if (lowLight) {
             stabilityPill.visibility = View.VISIBLE
             stabilityDot.background = M3eTheme.circle(this, M3eTheme.RAW_ACCENT)
@@ -1263,11 +1263,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             } else {
                 activeVideoIsHdr10 = false
                 videoCapture = null
-                val capMode = if (photoSubMode == PhotoSubMode.NIGHT || photoSubMode == PhotoSubMode.HDR) {
-                    ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                } else {
-                    ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-                }
+                // FAZ 16: Gece ve HDR dahil TÜM fotoğraf modlarında MAXIMIZE_QUALITY kullanılır!
+                // MINIMIZE_LATENCY Samsung ProVisual donanım demosaicing/MFNR'ı düşürdüğü için kaldırıldı.
+                val capMode = ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                 val capBuilder = ImageCapture.Builder()
                     .setCaptureMode(capMode)
                     .setJpegQuality(settings.jpegQuality)
@@ -1428,8 +1426,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
-            photoSubMode == PhotoSubMode.NIGHT -> "Gece • Hibrit 5-Kare Anti-Flare"
-            photoSubMode == PhotoSubMode.HDR -> "HDR+ • 3-Kare Dinamik Aralık"
+            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 3-Kare ProVisual + Rust"
+            photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
             selectedZoom >= 2.5f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Tele-Füzyon"
             selectedZoom >= 1.8f -> "Fotoğraf • 2x ProVisual"
@@ -1621,7 +1619,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             PhotoSubMode.NIGHT -> {
                 if (isFront) {
                     captureRustMultiFrameFusion(
-                        evSchedule = listOf(0.0f, 0.0f, 0.0f),
+                        evSchedule = listOf(0.0f, 0.0f),
                         rustMode = RustComputationalBridge.MODE_SELFIE_NIGHT,
                         prefix = "S25U_SELFIE_NIGHT",
                         uiTitle = "Selfie Gece",
@@ -1629,8 +1627,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         useSelfieLight = useIllum
                     )
                 } else {
+                    // 3 temiz MAXIMIZE_QUALITY kare (sabit 0.0 EV) -> sıfır piksellenme, sıfır el titremesi lekesi!
                     captureRustMultiFrameFusion(
-                        evSchedule = listOf(-0.3f, -0.3f, -0.3f, -0.3f, -0.3f),
+                        evSchedule = listOf(0.0f, 0.0f, 0.0f),
                         rustMode = RustComputationalBridge.MODE_NIGHT_HDR,
                         prefix = "S25U_NIGHT",
                         uiTitle = "Gece Modu",
@@ -1640,7 +1639,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
             PhotoSubMode.HDR -> captureRustMultiFrameFusion(
-                evSchedule = listOf(-1.6f, 0.0f, 0.5f),
+                // 0.0 EV İLK kare (kesin referans) + -1.5 EV İKİNCİ kare (yalnızca patlayan pencere/gökyüzü kurtarma)
+                evSchedule = listOf(0.0f, -1.5f),
                 rustMode = RustComputationalBridge.MODE_DAY_HDR,
                 prefix = "S25U_HDR",
                 uiTitle = "HDR+",
@@ -1649,15 +1649,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             )
             PhotoSubMode.PORTRAIT -> captureRustPortraitPhoto(useSelfieLight = useIllum)
             PhotoSubMode.PHOTO -> {
-                if (isFront && settings.autoLowLightProtection && isLowLightScene && RustComputationalBridge.isNativeReady) {
-                    captureRustMultiFrameFusion(
-                        evSchedule = listOf(0.0f, 0.0f, 0.0f),
-                        rustMode = RustComputationalBridge.MODE_SELFIE_NIGHT,
-                        prefix = "S25U_SELFIE",
-                        uiTitle = "Selfie Işığı",
-                        useGyroWait = false,
-                        useSelfieLight = useIllum
-                    )
+                // Ön ve arka standart Fotoğraf modunda gizli çoklu-kare atlama YOK -> daima anında,
+                // hayaletsiz ve uzaktan çekimde dahi cilt/sakal dokusunu %100 koruyan ProVisual HAL çekimi!
+                if (isFront && useIllum) {
+                    activateSelfieIllumination()
+                    mainHandler.postDelayed({ capturePhotoWithDynamicRangeAndTelephoto() }, 240L)
                 } else {
                     capturePhotoWithDynamicRangeAndTelephoto()
                 }
@@ -1746,6 +1742,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    deactivateSelfieIllumination()
                     isCapturingPhoto = false
                     shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
                     output.savedUri?.let {
@@ -1757,6 +1754,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    deactivateSelfieIllumination()
                     isCapturingPhoto = false
                     shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
                     Toast.makeText(this@HardwareAutoCameraActivity, "Hata: ${exception.message}", Toast.LENGTH_SHORT).show()
@@ -1790,33 +1788,14 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
-        // 1) Ters Işık Oto HDR+: Kapı/pencere patlamasını Fotoğraf modunda da kaynağında engelle!
-        if (lensFacing == CameraSelector.LENS_FACING_BACK &&
-            resolutionTier == ResolutionTier.MP_12 &&
-            isBacklitHdrScene &&
-            settings.autoLowLightProtection &&
-            RustComputationalBridge.isNativeReady
-        ) {
-            captureRustMultiFrameFusion(
-                evSchedule = listOf(-1.6f, 0.0f),
-                rustMode = RustComputationalBridge.MODE_DAY_HDR,
-                prefix = "S25U_AUTOHDR",
-                uiTitle = "Oto HDR+",
-                useGyroWait = false,
-                useSelfieLight = false
-            )
-            return
-        }
-
-        // 2) 3x / 5x Telefoto 3-Kare ZSL Füzyon: Sabit 0.0 EV (sıfır AE gecikmesi),
-        //    64x64 karo hizalama + derin siyah tabanı + duvar/deri gürültü temizliği!
+        // 3x / 5x Telefoto: Hızlı 2-kare MAXIMIZE_QUALITY ZSL Füzyon (0.0 EV, hayaletsiz)
         if (lensFacing == CameraSelector.LENS_FACING_BACK &&
             resolutionTier == ResolutionTier.MP_12 &&
             selectedZoom >= 2.5f &&
             RustComputationalBridge.isNativeReady
         ) {
             captureRustMultiFrameFusion(
-                evSchedule = listOf(0.0f, 0.0f, 0.0f),
+                evSchedule = listOf(0.0f, 0.0f),
                 rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
                 prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
                 uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",

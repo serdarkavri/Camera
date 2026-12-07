@@ -724,9 +724,9 @@ pub fn enhance_pro_clarity_in_place(
                 break;
             }
         }
-        // Sadece belirgin puslu taban (>14 sRGB) varsa yumuşak siyah noktası oturt (maksimum 0.014 lineer)
-        let black_floor = if black_srgb > 14 {
-            ((s2l[black_srgb] - s2l[10]) * 0.55).clamp(0.0, 0.014)
+        // Sadece belirgin ayna/ortam pusu (>18 sRGB) varsa çok hafif siyah tabanı oturt (siyah kıyafeti ezme!)
+        let black_floor = if black_srgb > 18 {
+            ((s2l[black_srgb] - s2l[14]) * 0.35).clamp(0.0, 0.006)
         } else {
             0.0
         };
@@ -856,10 +856,10 @@ pub fn enhance_pro_clarity_in_place(
 
                     let y_raw = yv * clarity_mult * shadow_mult;
 
-                    // Derin Siyah Tabanı (Deep-Black Toe): siyah deri ve koyu gölgeler sütlü griye dönmez!
-                    let y_adj = if y_raw < 0.06 {
-                        let blend = 1.0 - smoothstep(0.015, 0.06, y_raw);
-                        y_raw * (1.0 - blend * (0.008 / (y_raw + 0.008)))
+                    // Çok nazik siyah tabanı: siyah pantolon/ceket kıvrımlarını ezmeden temiz kontrast verir
+                    let y_adj = if y_raw < 0.04 {
+                        let blend = 1.0 - smoothstep(0.008, 0.04, y_raw);
+                        y_raw * (1.0 - blend * (0.003 / (y_raw + 0.003)))
                     } else {
                         y_raw
                     };
@@ -951,12 +951,10 @@ pub fn enhance_pro_clarity_in_place(
                 let detail = yc - avg4;
                 let abs_d = detail.abs();
 
-                // Gerçek yapısal kenarlara temiz 3D netlik ver; koyu düz bölgelerdeki kumlanmayı nazikçe bastır
-                let boost = if abs_d > 3.8 && abs_d < 26.0 && yc > 24.0 && yc < 242.0 {
-                    (detail * 0.24).clamp(-10.0, 10.0)
-                } else if yc < 85.0 && abs_d < 3.2 {
-                    // Koyu duvar ve siyah deri üzerindeki ince sensör kumlanmasını kenarları bozmadan yumuşat
-                    -detail * 0.30
+                // SIFIR-BULANIKLIK: Gölgedeki yüz/sakal/cilt dokusu ASLA yumuşatılmaz;
+                // yalnızca gerçek yapısal kenarlara temiz mikro-netlik verilir.
+                let boost = if abs_d > 4.0 && abs_d < 24.0 && yc > 24.0 && yc < 240.0 {
+                    (detail * 0.16).clamp(-7.0, 7.0)
                 } else {
                     0.0
                 };
