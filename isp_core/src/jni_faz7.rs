@@ -1,4 +1,4 @@
-use crate::pipeline::analyzer::analyze_yuv_preview;
+use crate::pipeline::analyzer::{analyze_rgba_preview, analyze_yuv_preview};
 use crate::pipeline::night::NightSession;
 use crate::pipeline::perf::set_performance_profile;
 use crate::pipeline::portrait::{
@@ -336,5 +336,60 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_en
     } else {
         JNI_FALSE
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_analyzePreviewRgba(
+    env: JNIEnv,
+    _class: JClass,
+    rgba_buf: JByteBuffer,
+    width: jint,
+    height: jint,
+    out_hist_buf: JByteBuffer,
+    out_grid_buf: JByteBuffer,
+    grid_w: jint,
+    grid_h: jint,
+) -> jlong {
+    if width < 16 || height < 16 {
+        return 12800;
+    }
+    let ptr = match env.get_direct_buffer_address(&rgba_buf) {
+        Ok(p) => p,
+        Err(_) => return 12800,
+    };
+    let cap = match env.get_direct_buffer_capacity(&rgba_buf) {
+        Ok(c) => c,
+        Err(_) => return 12800,
+    };
+    let hist_ptr = match env.get_direct_buffer_address(&out_hist_buf) {
+        Ok(p) => p,
+        Err(_) => return 12800,
+    };
+    let hist_cap = match env.get_direct_buffer_capacity(&out_hist_buf) {
+        Ok(c) => c,
+        Err(_) => return 12800,
+    };
+    let grid_ptr = match env.get_direct_buffer_address(&out_grid_buf) {
+        Ok(p) => p,
+        Err(_) => return 12800,
+    };
+    let grid_cap = match env.get_direct_buffer_capacity(&out_grid_buf) {
+        Ok(c) => c,
+        Err(_) => return 12800,
+    };
+
+    let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
+    let hist_slice = unsafe { std::slice::from_raw_parts_mut(hist_ptr, hist_cap) };
+    let grid_slice = unsafe { std::slice::from_raw_parts_mut(grid_ptr, grid_cap) };
+
+    analyze_rgba_preview(
+        slice,
+        width as usize,
+        height as usize,
+        hist_slice,
+        grid_slice,
+        grid_w.max(4) as usize,
+        grid_h.max(4) as usize,
+    )
 }
 

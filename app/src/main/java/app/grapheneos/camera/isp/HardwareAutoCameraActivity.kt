@@ -32,7 +32,9 @@ import android.util.Size
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.ScaleGestureDetector
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -91,7 +93,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz9E"
+        private const val TAG = "M3eHardwareFaz10"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -223,6 +225,17 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     private val liveHistCopy = ByteArray(192)
     private val liveGridCopy = ByteArray(ViewfinderOverlayView.GRID_W * ViewfinderOverlayView.GRID_H)
 
+    // 0-Akışlı PixelCopy (160x120) tamponu: CameraX'e 3. akış bağlamadan Histogram/Zebra/Focus Peaking!
+    private val sampleW = 160
+    private val sampleH = 120
+    private val pixelCopyBmp: Bitmap = Bitmap.createBitmap(sampleW, sampleH, Bitmap.Config.ARGB_8888)
+    private val pixelCopyBuf: ByteBuffer = ByteBuffer.allocateDirect(sampleW * sampleH * 4)
+    @Volatile
+    private var isPixelCopyActive: Boolean = false
+    @Volatile
+    private var isPixelCopyInFlight: Boolean = false
+    private var lastHighlightGuardAppliedLowLight: Boolean? = null
+
     @Volatile
     private var liveSceneLuma: Float = 128f
 
@@ -259,6 +272,114 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 activeAudioDspTag
             )
             mainHandler.postDelayed(this, 500L)
+        }
+    }
+
+    private val pixelCopySamplerRunnable = object : Runnable {
+        override fun run() {
+            if (!isPixelCopyActive) return
+            val proToolsOn = settings.hasActiveVisualProTools()
+            val delayMs = if (proToolsOn) 180L else 500L
+
+            if (!isVideoMode && !isCapturingPhoto && !isPixelCopyInFlight &&
+                RustComputationalBridge.isNativeReady && previewView.width > 0 && previewView.height > 0
+            ) {
+                val child = previewView.getChildAt(0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && child is SurfaceView && child.holder.surface.isValid) {
+                    isPixelCopyInFlight = true
+                    try {
+                        PixelCopy.request(
+                            child,
+                            pixelCopyBmp,
+                            { copyResult ->
+                                if (copyResult == PixelCopy.SUCCESS) {
+                                    analysisExecutor.execute {
+                                        try {
+                                            processSampledPreviewBitmap(proToolsOn)
+                                        } finally {
+                                            isPixelCopyInFlight = false
+                                        }
+                                    }
+                                } else {
+                                    isPixelCopyInFlight = false
+                                }
+                            },
+                            mainHandler
+                        )
+                    } catch (_: Exception) {
+                        isPixelCopyInFlight = false
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, delayMs)
+        }
+    }
+
+    private fun processSampledPreviewBitmap(proToolsOn: Boolean) {
+        pixelCopyBuf.rewind()
+        pixelCopyBmp.copyPixelsToBuffer(pixelCopyBuf)
+        pixelCopyBuf.rewind()
+        liveHistBuf.rewind()
+        liveGridBuf.rewind()
+
+        val packed = RustComputationalBridge.analyzePreviewRgba(
+            pixelCopyBuf,
+            sampleW,
+            sampleH,
+            liveHistBuf,
+            liveGridBuf,
+            ViewfinderOverlayView.GRID_W,
+            ViewfinderOverlayView.GRID_H
+        )
+
+        val avg = (packed and 0xFFFF_FFFFL).toFloat() / 100f
+        val spikeRatio = ((packed ushr 32) and 0xFFFF_FFFFL).toFloat() / 10000f
+
+        liveSceneLuma = liveSceneLuma * 0.65f + avg * 0.35f
+        liveBrightSpikeRatio = liveBrightSpikeRatio * 0.65f + spikeRatio * 0.35f
+        val lowNow = liveSceneLuma < 62f
+        val flareNow = lowNow && liveBrightSpikeRatio > 0.010f
+
+        if (proToolsOn) {
+            liveHistBuf.rewind()
+            liveHistBuf.get(liveHistCopy)
+            liveGridBuf.rewind()
+            liveGridBuf.get(liveGridCopy)
+            // PixelCopy zaten ekran yönelimindedir (0 derece, aynalanmamış)
+            viewfinderOverlay.updateAnalysis(liveHistCopy, liveGridCopy, 0, false)
+        }
+
+        if (lowNow != isLowLightScene || flareNow != isHighFlareScene || lastHighlightGuardAppliedLowLight != lowNow) {
+            isLowLightScene = lowNow
+            isHighFlareScene = flareNow
+            lastHighlightGuardAppliedLowLight = lowNow
+            runOnUiThread {
+                updateLiveLowLightUi(lowNow, flareNow)
+                adjustAdaptiveHighlightGuardEv(lowNow)
+            }
+        }
+    }
+
+    /**
+     * Karanlık odada -0.2 EV karartmasını otomatik 0.0 EV'ye çeker (ISO/gürültü artışını engeller);
+     * aydınlık/normal ortamda ise alın ve duvar parlamasına karşı -0.2 EV korumasını açar.
+     */
+    private fun adjustAdaptiveHighlightGuardEv(isDarkScene: Boolean) {
+        if (isVideoMode || userManuallyAdjustedEv || !settings.highlightGuardEv) return
+        if (photoSubMode != PhotoSubMode.PHOTO && photoSubMode != PhotoSubMode.PORTRAIT) return
+        val cam = camera ?: return
+        val exp = cam.cameraInfo.exposureState
+        if (!exp.isExposureCompensationSupported) return
+        val step = exp.exposureCompensationStep.toFloat().coerceAtLeast(0.05f)
+        val targetEv = if (isDarkScene) 0.0f else -0.20f
+        val idx = (targetEv / step).roundToInt()
+            .coerceIn(exp.exposureCompensationRange.lower, exp.exposureCompensationRange.upper)
+        if (idx != exp.exposureCompensationIndex) {
+            cam.cameraControl.setExposureCompensationIndex(idx)
+            val evVal = idx * step
+            val sign = if (evVal >= 0f) "+" else ""
+            evValueText.text = String.format(Locale.US, "%s%.1f EV", sign, evVal)
+            evSeekBar.progress = (idx - exp.exposureCompensationRange.lower).coerceIn(0, evSeekBar.max)
         }
     }
 
@@ -334,12 +455,17 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         super.onResume()
         M3eTheme.enableHighRefreshRate(this, settings.highRefresh120Hz)
         rotationController.start()
+        isPixelCopyActive = true
+        mainHandler.removeCallbacks(pixelCopySamplerRunnable)
+        mainHandler.postDelayed(pixelCopySamplerRunnable, 350L)
         updateHorizonSensorState()
         M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
         updateMotionSensorState()
     }
 
     override fun onPause() {
+        isPixelCopyActive = false
+        mainHandler.removeCallbacks(pixelCopySamplerRunnable)
         rotationController.stop()
         stopHorizonSensor()
         deactivateSelfieIllumination()
@@ -414,14 +540,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     private fun openProSettingsSheet() {
         performHaptic(settingsGearBtn, strong = false)
-        val hadProStream = (imageAnalysis != null && !isVideoMode)
         M3eSettingsSheet.show(this, settings) { requiresRebind ->
             loadFromSettingsStore()
             M3eTheme.enableHighRefreshRate(this, settings.highRefresh120Hz)
             viewfinderOverlay.applySettings(settings)
             updateHorizonSensorState()
-            val needProStream = settings.hasActiveVisualProTools()
-            if (requiresRebind || (!isVideoMode && hadProStream != needProStream)) {
+            if (requiresRebind) {
                 bindCurrentMode()
             } else {
                 syncHardwareCapabilities()
@@ -1112,24 +1236,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 imageCapture = capBuilder.build()
-                val needLiveOverlayStream = settings.hasActiveVisualProTools()
-                if (needLiveOverlayStream) {
-                    val analyzer = buildLowLightAnalyzer()
-                    imageAnalysis = analyzer
-                    camera = try {
-                        provider.bindToLifecycle(this, finalSelector, preview, imageCapture, analyzer)
-                    } catch (_: Exception) {
-                        imageAnalysis = null
-                        provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
-                    }
-                } else {
-                    // KRİTİK: 2-akışlı (Preview + ImageCapture) saf bağlama, S25 Ultra ProVisual HAL'ın
-                    // tam kalite donanım MFNR + HDR motorunu düşürmeden en yüksek netlikte çalıştırır!
-                    imageAnalysis = null
-                    isLowLightScene = false
-                    isHighFlareScene = false
-                    camera = provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
-                }
+                // KRİTİK (FAZ 10): Fotoğraf modunda Histogram / Zebra / Focus Peaking AÇIKKEN BİLE
+                // ImageAnalysis (3. akış) ASLA bağlanmaz; PixelCopy üzerinden 0-akışlı analiz yapılır!
+                // Böylece S25 Ultra ProVisual HAL tam kalite donanım MFNR + HDR her zaman %100 çalışır.
+                imageAnalysis = null
+                lastHighlightGuardAppliedLowLight = null
+                camera = provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
             }
 
             if (!isVideoMode && settings.highlightGuardEv && !userManuallyAdjustedEv &&
@@ -1186,7 +1298,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             photoSubMode == PhotoSubMode.NIGHT -> "Gece • Hibrit 5-Kare Anti-Flare"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • 3-Kare Dinamik Aralık"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
-            selectedZoom >= 1.8f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Füzyon"
+            selectedZoom >= 1.8f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} ProVisual"
             resolutionTier == ResolutionTier.MP_50 && settings.rust50MpNaturalEnabled -> "50MP • Rust Doğal Doku"
             else -> if (settings.proClarityEnabled && resolutionTier == ResolutionTier.MP_12) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • ${resolutionTier.label} ProVisual"
         }
@@ -1194,24 +1306,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun selectOpticalLens(requestedZoom: Float, animateChip: Boolean = true) {
-        val desiredPhysId = if (!isVideoMode && lensFacing == CameraSelector.LENS_FACING_BACK) {
-            when {
-                abs(requestedZoom - 3.0f) < 0.2f -> physicalBackLensIds[3.0f]
-                abs(requestedZoom - 5.0f) < 0.2f -> physicalBackLensIds[5.0f]
-                else -> null
-            }
-        } else {
-            null
-        }
-
+        // S25 Ultra'da mantıksal çoklu kamera (ID 0) üzerinde kalmak ProVisual HAL'ın
+        // 3x/5x çok kareli telefoto MFNR + OIS birleştirmesini aktif tutar.
+        boundPhysicalCameraId = null
         selectedZoom = requestedZoom
-        if (desiredPhysId != boundPhysicalCameraId) {
-            boundPhysicalCameraId = desiredPhysId
-            bindCurrentMode()
-        } else if (boundPhysicalCameraId == null) {
-            applyLogicalZoomInstant(requestedZoom)
-            syncHardwareCapabilities()
-        }
+        applyLogicalZoomInstant(requestedZoom)
+        syncHardwareCapabilities()
 
         refreshLensChips()
         if (animateChip) {
@@ -1507,18 +1607,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         if (isCapturingPhoto) return
         val cap = imageCapture ?: return
 
-        val isTelephoto = (lensFacing == CameraSelector.LENS_FACING_BACK && selectedZoom >= 1.8f && resolutionTier == ResolutionTier.MP_12)
-        if (isTelephoto && RustComputationalBridge.isNativeReady) {
-            captureRustMultiFrameFusion(
-                evSchedule = listOf(-0.2f, -0.2f),
-                rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
-                prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
-                uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Net",
-                useGyroWait = false,
-                useSelfieLight = false
-            )
-            return
-        }
+        // 2x / 3x / 5x Telefoto artık 2-akışlı Samsung ProVisual HAL tam donanım MFNR + OIS ile
+        // tek atışta (titreme olmadan) çekilir; Pro-Clarity açıksa sıfır-bulanıklık gölge chroma
+        // temizliği ve 3D mikro-kontrast uygulanır!
 
         val runProClarity12Mp = (resolutionTier == ResolutionTier.MP_12 && settings.proClarityEnabled)
         val runRustCustomDr = (resolutionTier == ResolutionTier.MP_12 && !runProClarity12Mp && settings.dynamicRangeProfile != RustComputationalBridge.DR_NATURAL)

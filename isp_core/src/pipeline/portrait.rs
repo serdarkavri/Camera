@@ -905,16 +905,35 @@ pub fn enhance_pro_clarity_in_place(
                 }
             });
 
-        // 3. SIFIR-BULANIKLIK İnce Kenar Netliği: Hiçbir pikseli yumuşatmaz; yalnızca gerçek kenarlara hafif 3D keskinlik verir
+        // 3. Gölge Renk Gürültüsü (Chroma) Temizliği + Doku Koruyucu Kenar Netliği:
+        //    - Gölgelerdeki (yc < 78) renkli kumlanmayı parlaklık dokusuna HİÇ dokunmadan temizler.
+        //    - Gerçek yapısal kenarlara (göz, battaniye dikişi, sakal, logo) gürültüyü abartmadan 3D netlik verir.
+        let mut cb_q = vec![0i8; pixels];
+        let mut cr_q = vec![0i8; pixels];
+        cb_q.par_chunks_mut(width)
+            .zip(cr_q.par_chunks_mut(width))
+            .enumerate()
+            .for_each(|(y, (cb_r, cr_r))| {
+                let off = y * width * 4;
+                for x in 0..width {
+                    let r = rgba[off + x * 4] as f32;
+                    let g = rgba[off + x * 4 + 1] as f32;
+                    let b = rgba[off + x * 4 + 2] as f32;
+                    let yc = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    cb_r[x] = ((b - yc) * 0.5389).clamp(-127.0, 127.0) as i8;
+                    cr_r[x] = ((r - yc) * 0.6350).clamp(-127.0, 127.0) as i8;
+                }
+            });
+
         rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, row)| {
-            if y < 1 || y >= height - 1 {
+            if y < 2 || y >= height - 2 {
                 return;
             }
             let r_prev = (y - 1) * width;
             let r_curr = y * width;
             let r_next = (y + 1) * width;
 
-            for x in 1..(width - 1) {
+            for x in 2..(width - 2) {
                 let yc = y_u8[r_curr + x] as f32;
                 let avg4 = 0.25
                     * (y_u8[r_prev + x] as f32
@@ -924,9 +943,37 @@ pub fn enhance_pro_clarity_in_place(
                 let detail = yc - avg4;
                 let abs_d = detail.abs();
 
-                // Sadece gerçek yapısal kenarları (göz, kirpik, sakal, logo) hafifçe keskinleştir; düz gürültüye dokunma!
-                if abs_d > 3.2 && abs_d < 26.0 && yc > 14.0 && yc < 242.0 {
-                    let boost = (detail * 0.20).clamp(-9.0, 9.0);
+                // Sadece gerçek yapısal kenarları keskinleştir (düşük ışık gürültüsünü abartma)
+                let boost = if abs_d > 3.6 && abs_d < 26.0 && yc > 22.0 && yc < 242.0 {
+                    (detail * 0.24).clamp(-10.0, 10.0)
+                } else {
+                    0.0
+                };
+
+                // Gölgelerde (<82) sıfır-netlik-kaybı ile 5x5 renk kumlanması temizliği
+                if yc < 82.0 {
+                    let shadow_blend = ((82.0 - yc) / 68.0).clamp(0.0, 1.0);
+                    let mut wsum = 1.0f32;
+                    let mut acc_cb = cb_q[r_curr + x] as f32;
+                    let mut acc_cr = cr_q[r_curr + x] as f32;
+                    for (oy, ox) in [(-2isize, 0isize), (2, 0), (0, -2), (0, 2), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                        let ni = ((y as isize + oy) as usize) * width + ((x as isize + ox) as usize);
+                        let dy = (y_u8[ni] as f32 - yc) * 0.06;
+                        let w = fast_exp_neg(dy * dy);
+                        acc_cb += cb_q[ni] as f32 * w;
+                        acc_cr += cr_q[ni] as f32 * w;
+                        wsum += w;
+                    }
+                    let ccb = (cb_q[r_curr + x] as f32) * (1.0 - shadow_blend) + (acc_cb / wsum) * shadow_blend;
+                    let ccr = (cr_q[r_curr + x] as f32) * (1.0 - shadow_blend) + (acc_cr / wsum) * shadow_blend;
+                    let out_y = (yc + boost).clamp(0.0, 255.0);
+                    let fr = (out_y + 1.5748 * ccr).clamp(0.0, 255.0) as u8;
+                    let fb = (out_y + 1.8556 * ccb).clamp(0.0, 255.0) as u8;
+                    let fg = ((out_y - 0.2126 * fr as f32 - 0.0722 * fb as f32) / 0.7152).clamp(0.0, 255.0) as u8;
+                    row[x * 4] = fr;
+                    row[x * 4 + 1] = fg;
+                    row[x * 4 + 2] = fb;
+                } else if boost.abs() > 0.2 {
                     row[x * 4] = (row[x * 4] as f32 + boost).clamp(0.0, 255.0) as u8;
                     row[x * 4 + 1] = (row[x * 4 + 1] as f32 + boost).clamp(0.0, 255.0) as u8;
                     row[x * 4 + 2] = (row[x * 4 + 2] as f32 + boost).clamp(0.0, 255.0) as u8;

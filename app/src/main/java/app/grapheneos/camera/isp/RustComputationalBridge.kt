@@ -103,4 +103,14 @@ object RustComputationalBridge {
         antiFlare: Boolean,
         awbSkinBalance: Boolean
     ): Boolean
+
+    external fun analyzePreviewRgba(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        outHistBuffer: ByteBuffer,
+        outGridBuffer: ByteBuffer,
+        gridW: Int,
+        gridH: Int
+    ): Long
 }

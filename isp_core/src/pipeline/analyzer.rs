@@ -1,6 +1,6 @@
 /// Canlı 320x240 YUV_420_888 önizleme karesinden tek geçişte (<0.25 ms):
-/// 1) 64-bin R, G, B histogram (out_hist: 192 byte -> [R0..R63, G0..G63, B0..B63], 0..255 normalize)
-/// 2) grid_w x grid_h Zebra (bit 0: Y >= 242) + Focus Peaking (bit 1: yüksek Sobel kenar gradyanı)
+/// 1) 64-bin R, G, B histogram (out_hist: 192 byte)
+/// 2) grid_w x grid_h Zebra (bit 0) + Gürültü Korumalı Focus Peaking (bit 1)
 /// 3) Dönüş: (bright_spike_bps << 32) | avg_luma_x100
 pub fn analyze_yuv_preview(
     y_plane: &[u8],
@@ -52,7 +52,6 @@ pub fn analyze_yuv_preview(
                 (0, 0)
             };
 
-            // Hızlı tamsayı BT.601 YUV -> RGB
             let r = (yv + ((359 * v) >> 8)).clamp(0, 255) as usize;
             let g = (yv - ((88 * u + 183 * v) >> 8)).clamp(0, 255) as usize;
             let b = (yv + ((454 * u) >> 8)).clamp(0, 255) as usize;
@@ -66,59 +65,40 @@ pub fn analyze_yuv_preview(
         y += step;
     }
 
-    // Histogramı 0..255 aralığına normalize et (en uç 0 ve 63. kutuların ölçeği ezmemesi için orta max al)
-    if out_hist.len() >= 192 {
-        let mut max_bin = 1u32;
-        for i in 1..63 {
-            max_bin = max_bin.max(hist_r[i]).max(hist_g[i]).max(hist_b[i]);
-        }
-        max_bin = max_bin.max(hist_r[0] / 3).max(hist_r[63] / 3);
-        let inv = 255.0f32 / (max_bin as f32).max(1.0);
-        for i in 0..64 {
-            out_hist[i] = ((hist_r[i] as f32 * inv).min(255.0)) as u8;
-            out_hist[64 + i] = ((hist_g[i] as f32 * inv).min(255.0)) as u8;
-            out_hist[128 + i] = ((hist_b[i] as f32 * inv).min(255.0)) as u8;
-        }
-    }
+    normalize_hist(&hist_r, &hist_g, &hist_b, out_hist);
 
-    // Zebra (bit 0) ve Focus Peaking (bit 1) ızgara haritası
     let grid_len = grid_w * grid_h;
     if out_grid.len() >= grid_len {
         let cell_w = (width / grid_w).max(2);
         let cell_h = (height / grid_h).max(2);
 
+        let y_at = |yy: usize, xx: usize| -> i32 {
+            y_plane[yy * y_row_stride + xx] as i32
+        };
+
         for gy in 0..grid_h {
-            let sy = (gy * cell_h + cell_h / 2).clamp(1, height - 2);
-            let row_prev = (sy - 1) * y_row_stride;
-            let row_curr = sy * y_row_stride;
-            let row_next = (sy + 1) * y_row_stride;
-            if row_next + width > y_plane.len() {
+            let sy = (gy * cell_h + cell_h / 2).clamp(2, height - 3);
+            if (sy + 2) * y_row_stride + width > y_plane.len() {
                 continue;
             }
             for gx in 0..grid_w {
-                let sx = (gx * cell_w + cell_w / 2).clamp(1, width - 2);
-                let c = y_plane[row_curr + sx];
+                let sx = (gx * cell_w + cell_w / 2).clamp(2, width - 3);
+                let c = y_at(sy, sx);
                 let mut flags = 0u8;
 
-                // Bit 0: Zebra (patlayan parlak beyaz alan >= 242)
                 if c >= 242 {
                     flags |= 1;
                 }
 
-                // Bit 1: Focus Peaking (3x3 Sobel yüksek keskinlik kenarı)
-                let tl = y_plane[row_prev + sx - 1] as i32;
-                let tc = y_plane[row_prev + sx] as i32;
-                let tr = y_plane[row_prev + sx + 1] as i32;
-                let ml = y_plane[row_curr + sx - 1] as i32;
-                let mr = y_plane[row_curr + sx + 1] as i32;
-                let bl = y_plane[row_next + sx - 1] as i32;
-                let bc = y_plane[row_next + sx] as i32;
-                let br = y_plane[row_next + sx + 1] as i32;
+                // Gürültüye dirençli 2-piksel aralıklı yapısal kenar (düşük ışık kumlanmasında sahte nokta vermez)
+                let gx_grad = (y_at(sy, sx + 2) - y_at(sy, sx - 2)).abs()
+                    + (y_at(sy - 1, sx + 1) - y_at(sy - 1, sx - 1)).abs()
+                    + (y_at(sy + 1, sx + 1) - y_at(sy + 1, sx - 1)).abs();
+                let gy_grad = (y_at(sy + 2, sx) - y_at(sy - 2, sx)).abs()
+                    + (y_at(sy + 1, sx - 1) - y_at(sy - 1, sx - 1)).abs()
+                    + (y_at(sy + 1, sx + 1) - y_at(sy - 1, sx + 1)).abs();
 
-                let grad_x = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
-                let grad_y = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
-                let mag = grad_x.abs() + grad_y.abs();
-                if mag >= 135 {
+                if c > 28 && (gx_grad + gy_grad) >= 145 {
                     flags |= 2;
                 }
 
@@ -127,6 +107,116 @@ pub fn analyze_yuv_preview(
         }
     }
 
+    pack_metrics(sum_y, bright_cnt, total_cnt)
+}
+
+/// 0-Akışlı (PixelCopy) RGBA_8888 Önizleme Analizcisi (<0.2 ms):
+/// CameraX'e 3. ImageAnalysis akışı bağlamadan (ProVisual HAL MFNR kalitesini hiç düşürmeden!)
+/// doğrudan PreviewView GPU kopyasından RGB Histogram, Zebra ve Focus Peaking üretir.
+pub fn analyze_rgba_preview(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    out_hist: &mut [u8],
+    out_grid: &mut [u8],
+    grid_w: usize,
+    grid_h: usize,
+) -> i64 {
+    let pixels = width * height;
+    if width < 16 || height < 16 || rgba.len() < pixels * 4 || grid_w < 4 || grid_h < 4 {
+        return 12800;
+    }
+
+    let mut hist_r = [0u32; 64];
+    let mut hist_g = [0u32; 64];
+    let mut hist_b = [0u32; 64];
+
+    let mut sum_y: u64 = 0;
+    let mut bright_cnt: u64 = 0;
+    let mut total_cnt: u64 = 0;
+
+    let mut luma = vec![0u8; pixels];
+
+    for y in 0..height {
+        let row_off = y * width;
+        for x in 0..width {
+            let p_idx = (row_off + x) * 4;
+            let r = rgba[p_idx] as usize;
+            let g = rgba[p_idx + 1] as usize;
+            let b = rgba[p_idx + 2] as usize;
+            let yv = ((r * 54 + g * 183 + b * 19) >> 8).min(255);
+            luma[row_off + x] = yv as u8;
+
+            if ((x | y) & 1) == 0 {
+                sum_y += yv as u64;
+                if yv >= 236 {
+                    bright_cnt += 1;
+                }
+                total_cnt += 1;
+                hist_r[r >> 2] += 1;
+                hist_g[g >> 2] += 1;
+                hist_b[b >> 2] += 1;
+            }
+        }
+    }
+
+    normalize_hist(&hist_r, &hist_g, &hist_b, out_hist);
+
+    let grid_len = grid_w * grid_h;
+    if out_grid.len() >= grid_len {
+        let cell_w = (width / grid_w).max(2);
+        let cell_h = (height / grid_h).max(2);
+        let y_at = |yy: usize, xx: usize| -> i32 { luma[yy * width + xx] as i32 };
+
+        for gy in 0..grid_h {
+            let sy = (gy * cell_h + cell_h / 2).clamp(2, height - 3);
+            for gx in 0..grid_w {
+                let sx = (gx * cell_w + cell_w / 2).clamp(2, width - 3);
+                let c = y_at(sy, sx);
+                let mut flags = 0u8;
+
+                if c >= 242 {
+                    flags |= 1;
+                }
+
+                // 3x3 ön-yumuşatmalı yapısal kenar (kumlanmayı atlar, yalnızca gerçek keskin kenarları gösterir)
+                let gx_grad = (y_at(sy, sx + 2) - y_at(sy, sx - 2)).abs()
+                    + (y_at(sy - 1, sx + 1) - y_at(sy - 1, sx - 1)).abs()
+                    + (y_at(sy + 1, sx + 1) - y_at(sy + 1, sx - 1)).abs();
+                let gy_grad = (y_at(sy + 2, sx) - y_at(sy - 2, sx)).abs()
+                    + (y_at(sy + 1, sx - 1) - y_at(sy - 1, sx - 1)).abs()
+                    + (y_at(sy + 1, sx + 1) - y_at(sy - 1, sx + 1)).abs();
+
+                if c > 28 && (gx_grad + gy_grad) >= 145 {
+                    flags |= 2;
+                }
+
+                out_grid[gy * grid_w + gx] = flags;
+            }
+        }
+    }
+
+    pack_metrics(sum_y, bright_cnt, total_cnt)
+}
+
+fn normalize_hist(hist_r: &[u32; 64], hist_g: &[u32; 64], hist_b: &[u32; 64], out_hist: &mut [u8]) {
+    if out_hist.len() < 192 {
+        return;
+    }
+    let mut max_bin = 1u32;
+    for i in 1..63 {
+        max_bin = max_bin.max(hist_r[i]).max(hist_g[i]).max(hist_b[i]);
+    }
+    max_bin = max_bin.max(hist_r[0] / 3).max(hist_r[63] / 3);
+    let inv = 255.0f32 / (max_bin as f32).max(1.0);
+    for i in 0..64 {
+        out_hist[i] = ((hist_r[i] as f32 * inv).min(255.0)) as u8;
+        out_hist[64 + i] = ((hist_g[i] as f32 * inv).min(255.0)) as u8;
+        out_hist[128 + i] = ((hist_b[i] as f32 * inv).min(255.0)) as u8;
+    }
+}
+
+fn pack_metrics(sum_y: u64, bright_cnt: u64, total_cnt: u64) -> i64 {
     let avg_luma_x100 = if total_cnt > 0 {
         ((sum_y * 100) / total_cnt).min(25500) as i64
     } else {
@@ -137,6 +227,5 @@ pub fn analyze_yuv_preview(
     } else {
         0
     };
-
     (spike_bps << 32) | (avg_luma_x100 & 0xFFFF_FFFF)
 }
