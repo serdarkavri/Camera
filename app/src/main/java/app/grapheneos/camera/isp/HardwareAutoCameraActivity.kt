@@ -63,6 +63,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.extensions.ExtensionsManager
@@ -97,7 +98,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz13"
+        private const val TAG = "M3eHardwareFaz14"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -134,6 +135,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var topBar: LinearLayout
     private lateinit var bottomDeck: LinearLayout
     private lateinit var viewfinderContainer: FrameLayout
+    private lateinit var previewAspectHost: FrameLayout
     private lateinit var previewView: PreviewView
     private lateinit var viewfinderOverlay: ViewfinderOverlayView
     private lateinit var focusRing: View
@@ -1057,7 +1059,16 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         lastVideoTuningHighFlare = false
 
         val finalSelector = buildCameraSelector()
+        val previewAspectStrategy = if (isVideoMode) {
+            AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+        } else {
+            AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+        }
+        val previewResSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(previewAspectStrategy)
+            .build()
         val previewBuilder = Preview.Builder()
+            .setResolutionSelector(previewResSelector)
         val previewExt = Camera2Interop.Extender(previewBuilder)
 
         val faceSupport = if (settings.facePriorityAf) {
@@ -1443,10 +1454,34 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         cam.cameraControl.startFocusAndMetering(action)
     }
 
+    private fun updatePreviewAspectBounds() {
+        if (!::viewfinderContainer.isInitialized || !::previewAspectHost.isInitialized) return
+        val cw = viewfinderContainer.width
+        val ch = viewfinderContainer.height
+        if (cw <= 0 || ch <= 0) return
+
+        // Fotoğraf modlarında 1:1 birebir 4:3 (3:4 portre ekran kutusu), Video modunda 16:9 (9:16)
+        val targetHOverW = if (isVideoMode) (16.0 / 9.0) else (4.0 / 3.0)
+        var targetW = cw
+        var targetH = (cw * targetHOverW).roundToInt()
+        if (targetH > ch) {
+            targetH = ch
+            targetW = (ch / targetHOverW).roundToInt().coerceAtMost(cw)
+        }
+
+        val lp = previewAspectHost.layoutParams as FrameLayout.LayoutParams
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.gravity = Gravity.CENTER
+            previewAspectHost.layoutParams = lp
+        }
+    }
+
     private fun handleTapToFocus(x: Float, y: Float) {
         val cam = camera ?: return
-        val w = viewfinderContainer.width.coerceAtLeast(1)
-        val h = viewfinderContainer.height.coerceAtLeast(1)
+        val w = previewAspectHost.width.coerceAtLeast(1)
+        val h = previewAspectHost.height.coerceAtLeast(1)
         lastFocusNormX = (x / w.toFloat()).coerceIn(0.10f, 0.90f)
         lastFocusNormY = (y / h.toFloat()).coerceIn(0.10f, 0.90f)
         hasUserTapFocus = true
@@ -1463,8 +1498,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     private fun showFocusRing(x: Float, y: Float) {
         val size = M3eTheme.dp(this, 64)
         val lp = focusRing.layoutParams as FrameLayout.LayoutParams
-        lp.leftMargin = (x - size / 2f).toInt().coerceIn(0, (viewfinderContainer.width - size).coerceAtLeast(0))
-        lp.topMargin = (y - size / 2f).toInt().coerceIn(0, (viewfinderContainer.height - size).coerceAtLeast(0))
+        lp.leftMargin = (x - size / 2f).toInt().coerceIn(0, (previewAspectHost.width - size).coerceAtLeast(0))
+        lp.topMargin = (y - size / 2f).toInt().coerceIn(0, (previewAspectHost.height - size).coerceAtLeast(0))
         focusRing.layoutParams = lp
         focusRing.visibility = View.VISIBLE
         focusRing.scaleX = 1.22f
@@ -1563,7 +1598,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
             PhotoSubMode.HDR -> captureRustMultiFrameFusion(
-                evSchedule = listOf(-2.2f, 0.0f, 0.8f),
+                evSchedule = listOf(-1.6f, 0.0f, 0.5f),
                 rustMode = RustComputationalBridge.MODE_DAY_HDR,
                 prefix = "S25U_HDR",
                 uiTitle = "HDR+",
@@ -1721,7 +1756,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             RustComputationalBridge.isNativeReady
         ) {
             captureRustMultiFrameFusion(
-                evSchedule = listOf(-2.0f, 0.0f),
+                evSchedule = listOf(-1.6f, 0.0f),
                 rustMode = RustComputationalBridge.MODE_DAY_HDR,
                 prefix = "S25U_AUTOHDR",
                 uiTitle = "Oto HDR+",
@@ -2203,7 +2238,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
             if (evSupported && targetIdx != lastAppliedIdx) {
                 lastAppliedIdx = targetIdx
-                val settleMs = if (rustMode == RustComputationalBridge.MODE_DAY_HDR) 260L else 170L
+                val settleMs = if (rustMode == RustComputationalBridge.MODE_DAY_HDR) 220L else 160L
                 val future = cam.cameraControl.setExposureCompensationIndex(targetIdx)
                 future.addListener(
                     { mainHandler.postDelayed({ fireFrameNow() }, settleMs) },
@@ -2507,6 +2542,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             rightQuickText.text = if (nightOn) "Açık" else "Oto"
         }
 
+        updatePreviewAspectBounds()
         viewfinderOverlay.applySettings(settings)
         refreshDrawerChips()
         syncModeCarouselInPlace()
@@ -2809,10 +2845,17 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
-        // ==================== 2. YUVARLATILMIŞ VİZÖR ALANI ====================
+        // ==================== 2. 1:1 BİREBİR (WYSIWYG) VİZÖR ALANI ====================
         viewfinderContainer = FrameLayout(this).apply {
+            setBackgroundColor(M3eTheme.BG_PURE_BLACK)
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                updatePreviewAspectBounds()
+            }
+        }
+
+        previewAspectHost = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0A0B0E"))
-            M3eTheme.clipRounded(this, 26)
+            M3eTheme.clipRounded(this, 22)
         }
 
         val scaleDetector = ScaleGestureDetector(
@@ -2838,7 +2881,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.PERFORMANCE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+            // KRİTİK (FAZ 14): FIT_CENTER + 4:3/16:9 kutu -> vizörde görünen = kaydedilen fotoğraf (SIFIR kırpma farkı!)
+            scaleType = PreviewView.ScaleType.FIT_CENTER
             setOnTouchListener { _, event ->
                 scaleDetector.onTouchEvent(event)
                 if (!scaleDetector.isInProgress && event.pointerCount == 1 && event.action == MotionEvent.ACTION_UP) {
@@ -2847,7 +2891,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 true
             }
         }
-        viewfinderContainer.addView(
+        previewAspectHost.addView(
             previewView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -2857,7 +2901,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         // 120Hz GPU Hızlandırmalı Pro Vizör Katmanı (Altın Oran / 3x3 / Histogram / Zebra / Focus Peaking / Su Terazisi)
         viewfinderOverlay = ViewfinderOverlayView(this)
-        viewfinderContainer.addView(
+        previewAspectHost.addView(
             viewfinderOverlay,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -2869,7 +2913,16 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             visibility = View.GONE
             background = M3eTheme.circle(this@HardwareAutoCameraActivity, Color.TRANSPARENT, Color.WHITE, 2)
         }
-        viewfinderContainer.addView(focusRing, FrameLayout.LayoutParams(M3eTheme.dp(this, 64), M3eTheme.dp(this, 64)))
+        previewAspectHost.addView(focusRing, FrameLayout.LayoutParams(M3eTheme.dp(this, 64), M3eTheme.dp(this, 64)))
+
+        viewfinderContainer.addView(
+            previewAspectHost,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+        )
 
         stabilityPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
