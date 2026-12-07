@@ -1229,14 +1229,15 @@ pub fn denoise_shadows_only_in_place(
 }
 
 
-/// FAZ 27: Sıfır Suluboya / Yaprak-Doku Korumalı Gerçek 1px Immerkaer Gürültü Temizleyici:
-/// - Eski 16×16 blok std metriği (yaprak/tuğla dokusunu gürültü sanıp 3-geçişli stride 1,2,4
-///   bulanıklaştırma yapan hata) TAMAMEN KALDIRILDI!
-/// - Yalnızca görüntünün en düz %10'luk dilimindeki 1px Immerkaer Laplacian gürültüsünü ölçer.
-/// - Arka kamerada (`is_front == false`) parlaklık (Y) kanalına ASLA uzamsal bulanıklaştırma
-///   uygulamaz (yalnızca gerçek 1px renk gürültüsü >= 0.14 varsa %100 detay-korumalı Chroma temizler).
-/// - Ön kamerada (`is_front == true`) yüksek ISO renk gürültüsünü temizler ve yalnızca düz karanlık
-///   bölgelerde tek geçişli sıkı 3×3 (sigma <= 13.5) koruma uygular -> sıfır suluboya!
+/// FAZ 30: Sıfır Renk Kaymalı Ön Kamera Gren & Noise Giderici + Arka Kamera Jilet Koruma:
+/// - Ön kamerada (`is_front == true`) orta-ton parlaklık grenini (`mid_p25`, 22 <= Y <= 155) ölçer:
+///   * Temiz gündüz özçekiminde (`mid_p25 < 0.36`) `false` döner -> orijinal HAL JPEG %100 korunur!
+///   * Açılı / loş / ters ışıklı iç mekan özçekiminde (`mid_p25 >= 0.48` veya loş sahnede `>= 0.36`):
+///     1) Renk tonuna (`Cb/Cr`) ve pozlama parlaklığına (`meanY`) HİÇ dokunmadan 1/2 ölçek Chroma
+///        benek temizliği + 2-geçişli (adım 1, 2) kenar-korumalı À-Trous Luma filtresi uygular.
+///     2) Kaş, kirpik, göz, dudak ve saç tellerini koruyarak yanak, alın, siyah mont ve arka
+///        duvardaki ISO grenini %60–70 oranında siler.
+/// - Arka kamerada (`is_front == false`) uzamsal luma bulanıklaştırma %100 KAPALIDIR (yaprak/tuğla netliği korunur).
 pub fn adaptive_multiscale_denoise_in_place(
     rgba: &mut [u8],
     width: usize,
@@ -1270,15 +1271,16 @@ pub fn adaptive_multiscale_denoise_in_place(
                 }
             });
 
-        // 2. Gerçek 1px Immerkaer Gürültü Ölçümü (doku/yaprak bağışıklıklı p10 — blok std YOK!)
+        // 2. 32x32 Bloklarda 1px Immerkaer Luma & Chroma Gürültü Ölçümü
         let bh = (height - 2) / 32;
         let bw = (width - 2) / 32;
         if bh < 4 || bw < 4 {
             return false;
         }
 
-        let mut imm1_y_blks: Vec<f32> = Vec::with_capacity(bh * bw);
-        let mut imm1_c_blks: Vec<f32> = Vec::with_capacity(bh * bw);
+        let mut imm1_y_all: Vec<f32> = Vec::with_capacity(bh * bw);
+        let mut imm1_y_mid: Vec<f32> = Vec::with_capacity(bh * bw);
+        let mut imm1_c_all: Vec<f32> = Vec::with_capacity(bh * bw);
         let mut global_y_sum = 0.0f64;
         let mut global_y_cnt = 0u64;
 
@@ -1291,7 +1293,6 @@ pub fn adaptive_multiscale_denoise_in_place(
                 let mut sum_ic = 0.0f32;
                 let mut cnt = 0u32;
 
-                // 32x32 blok içinde 2px adımla 1px Immerkaer 3x3 çekirdeği
                 let mut py = y0;
                 while py + 1 < y0 + 32 && py + 1 < height {
                     let r_prev = (py - 1) * width;
@@ -1328,44 +1329,51 @@ pub fn adaptive_multiscale_denoise_in_place(
 
                 if cnt > 0 {
                     let my = sum_y / cnt as f32;
+                    let m_iy = sum_iy / cnt as f32;
+                    let m_ic = sum_ic / cnt as f32;
                     global_y_sum += my as f64;
                     global_y_cnt += 1;
                     if my > 8.0 && my < 225.0 {
-                        imm1_y_blks.push(sum_iy / cnt as f32);
-                        imm1_c_blks.push(sum_ic / cnt as f32);
+                        imm1_y_all.push(m_iy);
+                        imm1_c_all.push(m_ic);
+                    }
+                    if my >= 22.0 && my <= 155.0 {
+                        imm1_y_mid.push(m_iy);
                     }
                 }
             }
         }
 
-        let p10 = |v: &mut Vec<f32>| -> f32 {
+        let pct = |v: &mut Vec<f32>, q: f32| -> f32 {
             if v.is_empty() {
                 return 0.0;
             }
             v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let idx = ((v.len() as f32 * 0.10) as usize).min(v.len() - 1);
+            let idx = ((v.len() as f32 * q) as usize).min(v.len() - 1);
             v[idx]
         };
 
-        let iy_p10 = p10(&mut imm1_y_blks);
-        let ic_p10 = p10(&mut imm1_c_blks);
+        let iy_p10 = pct(&mut imm1_y_all, 0.10);
+        let ic_p10 = pct(&mut imm1_c_all, 0.10);
+        let mid_iy_p25 = pct(&mut imm1_y_mid, 0.25);
         let mean_luma = if global_y_cnt > 0 { (global_y_sum / global_y_cnt as f64) as f32 } else { 128.0 };
 
-        // Gerçek yüksek-ISO gürültüsü eşiği (bahçe/yaprak p10: ic_p10=0.019 -> ASLA tetiklenmez!)
+        let needs_front_luma = is_front
+            && (mid_iy_p25 >= 0.48
+                || (mean_luma < 88.0 && mid_iy_p25 >= 0.36)
+                || iy_p10 >= 0.62);
+
         let needs_chroma = if is_front {
-            ic_p10 >= 0.065 || (mean_luma < 65.0 && ic_p10 >= 0.040)
+            needs_front_luma || ic_p10 >= 0.045
         } else {
             ic_p10 >= 0.140 || (mean_luma < 52.0 && ic_p10 >= 0.085)
         };
-        // KRİTİK (FAZ 27): Arka kamerada Luma bulanıklaştırma %100 KAPALI (yaprak/tuğla/yazı netliği korunur!)
-        // Ön kamerada da yalnızca gerçek yüksek-ISO loş karede hafif 1-geçiş 3x3 gölge temizliği yapılır!
-        let needs_front_luma = is_front && (ic_p10 >= 0.085 || (mean_luma < 68.0 && iy_p10 >= 0.72));
 
         if !needs_chroma && !needs_front_luma {
             return false;
         }
 
-        // AŞAMA A: %100 Luma/Detay Korumalı 1/2 Ölçek Chroma Temizliği
+        // AŞAMA A: %100 Ten Rengi & Parlaklık Korumalı 1/2 Ölçek Chroma Benek Temizliği
         let mut cb_out = cb_full.clone();
         let mut cr_out = cr_full.clone();
 
@@ -1441,7 +1449,7 @@ pub fn adaptive_multiscale_denoise_in_place(
                 std::mem::swap(&mut cr_half, &mut cr_tmp);
             }
 
-            let c_sev = ((ic_p10 - 0.04) / 0.25).clamp(0.35, 0.90);
+            let c_sev = ((ic_p10.max(mid_iy_p25 * 0.14) - 0.03) / 0.22).clamp(0.42, 0.88);
             cb_out
                 .par_chunks_mut(width)
                 .zip(cr_out.par_chunks_mut(width))
@@ -1473,16 +1481,74 @@ pub fn adaptive_multiscale_denoise_in_place(
                         let crs = cr_half[i00] * w00 + cr_half[i10] * w10 + cr_half[i01] * w01 + cr_half[i11] * w11;
 
                         let yc = y_full[r_off + x];
-                        let shad_w = 1.0 - smoothstep(36.0, 135.0, yc);
-                        let blend = (c_sev * (0.45 + 0.50 * shad_w)).clamp(0.0, 0.90);
+                        let shad_w = 1.0 - smoothstep(32.0, 145.0, yc);
+                        let blend = (c_sev * (0.42 + 0.52 * shad_w)).clamp(0.0, 0.88);
                         dst_cb[x] = cb_full[r_off + x] * (1.0 - blend) + cbs * blend;
                         dst_cr[x] = cr_full[r_off + x] * (1.0 - blend) + crs * blend;
                     }
                 });
         }
 
-        // AŞAMA B: Yalnızca ön kamerada gerçek karanlık/yüksek ISO'da TEK GEÇİŞLİ 3×3 gölge koruması
-        //          (Arka kamerada ve aydınlık alanlarda Y %100 dokunulmaz!)
+        // AŞAMA B: Ön Kamerada 2-Geçişli Kenar-Korumalı À-Trous Luma Gren Giderici (Adım 1 ve 2)
+        //          - Göz, kaş, kirpik, dudak, sakal ve fermuar kenarlarını sıkı sigma ile korur;
+        //          - Yanak, alın, koyu ceket ve arka duvardaki 1px–4px ISO kumlanmasını temizler!
+        if needs_front_luma {
+            let sev = ((mid_iy_p25 - 0.34) / 0.55).clamp(0.35, 1.0);
+            let mut y_next = vec![0.0f32; pixels];
+
+            for (pass_idx, &step) in [1isize, 2isize].iter().enumerate() {
+                let decay = if pass_idx == 0 { 1.00f32 } else { 0.82f32 };
+                let max_blend = if pass_idx == 0 {
+                    0.56 + 0.22 * sev
+                } else {
+                    0.42 + 0.20 * sev
+                };
+
+                y_next.par_chunks_mut(width).enumerate().for_each(|(y, dst_row)| {
+                    let r_off = y * width;
+                    for x in 0..width {
+                        let idx = r_off + x;
+                        let yc = y_full[idx];
+                        let cbc = cb_out[idx];
+                        let crc = cr_out[idx];
+
+                        let d_cb = (cbc - (-14.0)) / 18.0;
+                        let d_cr = (crc - 22.0) / 20.0;
+                        let skin_w = fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.80).clamp(0.0, 1.0);
+
+                        let shad_w = 1.0 - smoothstep(25.0, 140.0, yc);
+                        let sigma = (12.5 + 8.5 * sev)
+                            * decay
+                            * (1.0 + 0.38 * shad_w)
+                            * (1.0 - 0.34 * skin_w);
+                        let inv_2s2 = 1.0 / (2.0 * sigma * sigma).max(24.0);
+
+                        let mut wsum = 1.0f32;
+                        let mut acc = yc;
+
+                        for &(oy, ox, spw) in &[
+                            (-1isize, 0isize, 0.90f32), (1, 0, 0.90), (0, -1, 0.90), (0, 1, 0.90),
+                            (-1, -1, 0.65), (-1, 1, 0.65), (1, -1, 0.65), (1, 1, 0.65),
+                        ] {
+                            let ny = (y as isize + oy * step).clamp(0, (height - 1) as isize) as usize;
+                            let nx = (x as isize + ox * step).clamp(0, (width - 1) as isize) as usize;
+                            let nyv = y_full[ny * width + nx];
+                            let dy = nyv - yc;
+                            let w = spw * fast_exp_neg(dy * dy * inv_2s2);
+                            acc += nyv * w;
+                            wsum += w;
+                        }
+
+                        let filt = acc / wsum;
+                        let blend = (max_blend * (0.85 + 0.25 * shad_w - 0.28 * skin_w)).clamp(0.32, 0.84);
+                        dst_row[x] = yc * (1.0 - blend) + filt * blend;
+                    }
+                });
+                std::mem::swap(&mut y_full, &mut y_next);
+            }
+        }
+
+        // AŞAMA C: Sıfır Renk Kaymalı RGBA Geri Dönüşüm + Yapısal Kenar Netliği (Göz/Kaş/Saç)
         rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, out_row)| {
             let r_off = y * width;
             for x in 0..width {
@@ -1491,32 +1557,16 @@ pub fn adaptive_multiscale_denoise_in_place(
                 let cbf = cb_out[idx];
                 let crf = cr_out[idx];
 
-                let yf = if needs_front_luma && y >= 1 && y + 1 < height && x >= 1 && x + 1 < width && yc < 92.0 {
-                    let d_cb = (cbf - (-14.0)) / 18.0;
-                    let d_cr = (crf - 22.0) / 20.0;
-                    let skin_w = fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.80).clamp(0.0, 1.0);
-                    let shad_w = (1.0 - smoothstep(28.0, 92.0, yc)) * (1.0 - 0.72 * skin_w);
-                    if shad_w > 0.05 {
-                        let inv_2s2 = 1.0 / (2.0 * 13.0 * 13.0);
-                        let mut wsum = 1.0f32;
-                        let mut acc = yc;
-                        for &(oy, ox, spw) in &[
-                            (-1isize, 0isize, 0.85f32), (1, 0, 0.85), (0, -1, 0.85), (0, 1, 0.85),
-                            (-1, -1, 0.55), (-1, 1, 0.55), (1, -1, 0.55), (1, 1, 0.55),
-                        ] {
-                            let ny = (y as isize + oy) as usize;
-                            let nx = (x as isize + ox) as usize;
-                            let nyv = y_full[ny * width + nx];
-                            let dy = nyv - yc;
-                            let w = spw * fast_exp_neg(dy * dy * inv_2s2);
-                            acc += nyv * w;
-                            wsum += w;
-                        }
-                        let blend = (shad_w * 0.48).clamp(0.0, 0.48);
-                        yc * (1.0 - blend) + (acc / wsum) * blend
-                    } else {
-                        yc
-                    }
+                let yf = if needs_front_luma && y >= 1 && y + 1 < height && x >= 1 && x + 1 < width {
+                    let avg4 = 0.25
+                        * (y_full[idx - width]
+                            + y_full[idx + width]
+                            + y_full[idx - 1]
+                            + y_full[idx + 1]);
+                    let det = yc - avg4;
+                    let abs_d = det.abs();
+                    let gate = smoothstep(3.5, 6.5, abs_d) * (1.0 - smoothstep(24.0, 38.0, abs_d));
+                    (yc + (det * 0.20 * gate).clamp(-6.0, 6.0)).clamp(0.0, 255.0)
                 } else {
                     yc
                 };

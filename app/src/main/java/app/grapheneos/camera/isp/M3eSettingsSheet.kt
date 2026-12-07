@@ -2,6 +2,7 @@ package app.grapheneos.camera.isp
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -13,7 +14,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 
 object M3eSettingsSheet {
 
@@ -23,26 +23,28 @@ object M3eSettingsSheet {
         onSettingsChanged: (requiresRebind: Boolean) -> Unit,
         onResetAll: (() -> Unit)? = null
     ) {
-        fun confirmAndReset(parentDialog: Dialog) {
+        fun confirmWipeAndRestart(parentDialog: Dialog) {
             android.app.AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Varsayılana Sıfırla")
-                .setMessage("Tüm kamera ayarları, odak/EV ve mod tercihleri fabrika varsayılanına döndürülsün mü?")
+                .setTitle("Tüm Verileri ve Önbelleği Sil")
+                .setMessage("Uygulamanın tüm verileri ile önbelleği silinip kamera sıfırdan yeniden başlatılsın mı?")
                 .setNegativeButton("İptal", null)
-                .setPositiveButton("Sıfırla") { _, _ ->
-                    settings.resetToDefaults()
-                    if (RustComputationalBridge.isNativeReady) {
-                        RustComputationalBridge.setPerformanceProfile(settings.perfProfile)
-                    }
-                    if (onResetAll != null) {
-                        onResetAll()
-                    } else {
-                        onSettingsChanged(true)
-                    }
-                    Toast.makeText(activity, "Tüm kamera ayarları varsayılana sıfırlandı.", Toast.LENGTH_SHORT).show()
+                .setPositiveButton("Sil ve Yeniden Başlat") { _, _ ->
                     parentDialog.dismiss()
+                    settings.wipeAllDataAndCache()
+                    val launchIntent = activity.packageManager
+                        .getLaunchIntentForPackage(activity.packageName)
+                        ?.apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                        }
+                    if (launchIntent != null) {
+                        activity.startActivity(launchIntent)
+                    }
+                    activity.finishAffinity()
+                    Runtime.getRuntime().exit(0)
                 }
                 .show()
         }
+
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.apply {
@@ -73,7 +75,7 @@ object M3eSettingsSheet {
             }
         )
 
-        // Başlık satırı
+        // Başlık satırı (Sadece Başlık + Kapat; solundaki Sıfırla kaldırıldı)
         val headerRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -93,23 +95,6 @@ object M3eSettingsSheet {
             setTextColor(M3eTheme.RAW_ACCENT)
         })
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        val headerResetBtn = TextView(activity).apply {
-            text = "Sıfırla"
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(M3eTheme.VIDEO_RED)
-            gravity = Gravity.CENTER
-            background = M3eTheme.roundedRect(activity, Color.parseColor("#24FF453A"), 16, Color.parseColor("#55FF453A"), 1)
-            setPadding(M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 6), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 6))
-            setOnClickListener { confirmAndReset(dialog) }
-        }
-        headerRow.addView(
-            headerResetBtn,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = M3eTheme.dp(activity, 8)
-            }
-        )
 
         val closeBtn = TextView(activity).apply {
             text = "Kapat"
@@ -292,8 +277,8 @@ object M3eSettingsSheet {
             )
         }
 
-        // ==================== 1. GÖRÜNTÜ, RENK & HAL İŞ BİRLİĞİ ====================
-        addSectionHeader("GÖRÜNTÜ, RENK & PROVISUAL HAL")
+        // ==================== 1. GÖRÜNTÜ İŞLEME MOTORU ====================
+        addSectionHeader("GÖRÜNTÜ İŞLEME MOTORU")
 
         addSegmentRow(
             title = "Görüntü İşleme Motoru",
@@ -302,100 +287,8 @@ object M3eSettingsSheet {
             initialIdx = settings.halEngineMode
         ) { settings.halEngineMode = it }
 
-        addSegmentRow(
-            title = "Dinamik Aralık Profili",
-            subtitle = "Gölge açma, parlama koruması ve doğal renk eğrisi",
-            options = listOf("Doğal", "Geniş HDR", "Sinematik"),
-            initialIdx = settings.dynamicRangeProfile
-        ) { settings.dynamicRangeProfile = it }
-
-        addToggleRow(
-            title = "Samsung ProVisual Extensions (Donanım MFNR)",
-            subtitle = "Ön ve arka kamerada Samsung'un gerçek çok-kareli düşük ışık ve HDR motorunu açar",
-            initial = settings.samsungExtensionsEnabled,
-            requiresRebind = true
-        ) { settings.samsungExtensionsEnabled = it }
-
-        addToggleRow(
-            title = "Pro Mikro-Detay & Gerçek Cilt Tonu (Rust)",
-            subtitle = "Sakal, göz, saç ve kumaş detaylarını bozmadan güçlendirir; sütlü pusu ve turuncu cilt kaymasını siler",
-            initial = settings.trueDetailSkinEngine
-        ) { settings.trueDetailSkinEngine = it }
-
-        addToggleRow(
-            title = "6–8 Kare Sıkıştırmasız YUV Burst MFNR (Ön + Arka)",
-            subtitle = "Loş/ters ışık ve Gece'de 250ms'de 6–8 ham YUV karesini birleştirip sıfır detay kaybıyla greni siler",
-            initial = settings.trueYuvBurstMfnr
-        ) { settings.trueYuvBurstMfnr = it }
-
-        addToggleRow(
-            title = "Akıllı Multi-Scale Gürültü Yok Edici (Wavelet)",
-            subtitle = "Temiz gündüz karesine hiç dokunmaz (0% kayıp); loş/ters ışık kaba grenini renk bozmadan siler",
-            initial = settings.adaptiveWaveletDenoise
-        ) { settings.adaptiveWaveletDenoise = it }
-
-        addToggleRow(
-            title = "Gölge & Alt Bölge Gürültü Temizliği (Rust)",
-            subtitle = "Yüz ve ten rengine hiç dokunmadan koyu kıyafet ve gölgelerdeki kumlanmayı siler",
-            initial = settings.shadowDenoiseEnabled
-        ) { settings.shadowDenoiseEnabled = it }
-
-        addToggleRow(
-            title = "Pro-Clarity (Siyah Nokta & 3D Netlik)",
-            subtitle = "Sıfır bulanıklıkla siyah derinliği, yumuşak parlama omuzu ve %98 kayıt",
-            initial = settings.proClarityEnabled
-        ) { settings.proClarityEnabled = it }
-
-        addToggleRow(
-            title = "Yüz / Göz Öncelikli Odak (Face AF)",
-            subtitle = "Donanım yüz algılama ile odağı el/telefon yerine yüz ve gözlere kilitler",
-            initial = settings.facePriorityAf,
-            requiresRebind = true
-        ) { settings.facePriorityAf = it }
-
-        addToggleRow(
-            title = "Parlama Korumalı Pozlama (-0.2 EV)",
-            subtitle = "Tepe ışığı altında alın ve açık renk duvarların patlamasını önler",
-            initial = settings.highlightGuardEv,
-            requiresRebind = true
-        ) { settings.highlightGuardEv = it }
-
-        addToggleRow(
-            title = "İç Mekan AWB & Cilt Kızarıklık Dengesi",
-            subtitle = "Sıcak ampul sarılığını yumuşatır, kulak/boyun kızarıklığını dengeler",
-            initial = settings.indoorAwbSkinBalance
-        ) { settings.indoorAwbSkinBalance = it }
-
-        addToggleRow(
-            title = "Anti-Flare (Parlama Bastırma)",
-            subtitle = "Sokak lambası ve güçlü ışıkların lens yansıma pusunu temizler",
-            initial = settings.antiFlareEnabled
-        ) { settings.antiFlareEnabled = it }
-
-        addToggleRow(
-            title = "50MP Rust Doğal Doku",
-            subtitle = "50MP çekimlerde yapay keskinleştirmeyi yumuşatıp doğal doku korur",
-            initial = settings.rust50MpNaturalEnabled
-        ) { settings.rust50MpNaturalEnabled = it }
-
-        val qOptions = listOf(92, 96, 98)
-        val qIdx = qOptions.indexOf(settings.jpegQuality).coerceAtLeast(1)
-        addSegmentRow(
-            title = "JPEG Kayıt Kalitesi",
-            subtitle = "Yüksek kalite daha fazla detay, düşük kalite daha küçük dosya",
-            options = listOf("%92", "%96", "%98"),
-            initialIdx = qIdx,
-            requiresRebind = true
-        ) { settings.jpegQuality = qOptions[it] }
-
-        addToggleRow(
-            title = "Gizlilik: EXIF Temizleme",
-            subtitle = "Konum, cihaz kimliği ve lens seri bilgilerini RAW/JPEG'den temizler",
-            initial = settings.stripExifPrivacy
-        ) { settings.stripExifPrivacy = it }
-
         // ==================== 2. VİZÖR & ODAK ARAÇLARI ====================
-        addSectionHeader("VİZÖR & ODAK ARAÇLARI (ZERO-COST RUST)")
+        addSectionHeader("VİZÖR & ODAK ARAÇLARI")
 
         addSegmentRow(
             title = "Kılavuz Izgara",
@@ -431,86 +324,54 @@ object M3eSettingsSheet {
         // ==================== 3. GECE, SELFIE & VİDEO ====================
         addSectionHeader("GECE, SELFIE & VİDEO")
 
-        addToggleRow(
-            title = "Otomatik Düşük Işık Koruması",
-            subtitle = "Karanlık ortamı algılayıp fotoğraf ve videoda gürültüyü azaltır",
-            initial = settings.autoLowLightProtection
-        ) { settings.autoLowLightProtection = it }
-
         addSegmentRow(
             title = "Selfie Işığı (5600K Lens-Kalkanlı)",
-            subtitle = "Kamera deliği çevresini siyah kalkanla koruyarak lens pusunu keser; Oto yalnız gerçek karanlıkta açılır",
+            subtitle = "Kamera deliği çevresini siyah kalkanla koruyarak lens pusunu keser",
             options = listOf("Oto", "Açık", "Kapalı"),
             initialIdx = settings.selfieIllumMode
         ) { settings.selfieIllumMode = it }
 
         addSegmentRow(
-            title = "Video Ses Odağı (DSP)",
+            title = "Video Ses Odağı",
             subtitle = "Konuşurken insan sesine odaklanır, rüzgâr ve ortam gürültüsünü keser",
             options = listOf("Ses Odağı", "Rüzgâr Kes", "Stereo"),
             initialIdx = settings.audioFocusProfile
         ) { settings.audioFocusProfile = it }
 
         addToggleRow(
-            title = "Ön Kamera 2-Kare Hızlı MFNR & Gerçek Ton (Rust)",
-            subtitle = "2 ardışık kareyi birleştirip yüz ve koyu kıyafet kumlanmasını doku bozmadan siler, gerçek ten tonu verir",
-            initial = settings.frontDayMfnrEnabled
-        ) { settings.frontDayMfnrEnabled = it }
-
-        addToggleRow(
-            title = "Ön Kamera Mikro-Halka Yumuşatma (Rust)",
-            subtitle = "Kapalıyken vizörle 1:1 aynı ProVisual renk ve sıfır çift-JPEG; açıksa yalnız sert 1px halkaları yumuşatır",
-            initial = settings.frontNaturalSkinRefine
-        ) { settings.frontNaturalSkinRefine = it }
-
-        addToggleRow(
-            title = "Arka Kamera 10-bit HDR Video (HLG)",
-            subtitle = "Arka kamerada Samsung ProVisual 10-bit HDR (ön kamera zengin doğal SDR kalır)",
+            title = "Arka Kamera 10-bit HDR Video",
+            subtitle = "Arka kamerada Samsung ProVisual 10-bit HLG HDR video kaydı",
             initial = settings.videoHdr10Bit,
             requiresRebind = true
         ) { settings.videoHdr10Bit = it }
 
         addToggleRow(
-            title = "Ön Kamera 10-bit HLG Video",
-            subtitle = "Kapalıyken ön video soluk/yeşilimsi HLG yerine canlı doğal ten ve yüksek kontrast verir",
-            initial = settings.frontVideoHdr10,
-            requiresRebind = true
-        ) { settings.frontVideoHdr10 = it }
-
-        addToggleRow(
-            title = "Ön Kamera Video Sabitleme + 3DNR (MCTF)",
-            subtitle = "Açıkken Samsung/Qualcomm zamansal 3D gürültü azaltma aktif olur; koyu kıyafet kumlanmasını siler",
+            title = "Ön Kamera Video Sabitleme",
+            subtitle = "Ön kamera video çekimlerinde titreşim azaltma ve 3DNR",
             initial = settings.frontVideoEis,
             requiresRebind = true
         ) { settings.frontVideoEis = it }
 
         addToggleRow(
-            title = "Yüksek Video Bit Hızı (60 Mbps)",
-            subtitle = "4K60 için 60Mbps, 4K30 için 44Mbps; karanlık duvar ve siyah geçişlerde sıfır bloklanma",
-            initial = settings.videoHighBitrate,
-            requiresRebind = true
-        ) { settings.videoHighBitrate = it }
-
-        addToggleRow(
-            title = "Süper Sabit Video (OIS + EIS)",
-            subtitle = "360° elde çekimlerde önizleme ve kayıt sabitlemesi",
+            title = "Süper Sabit Video",
+            subtitle = "360° elde çekimlerde optik OIS + EIS sabitlemesi",
             initial = settings.videoSuperSteady,
             requiresRebind = true
         ) { settings.videoSuperSteady = it }
 
         addToggleRow(
             title = "Ön Kamera Aynalama",
-            subtitle = "Kapalıyken tişört/tabela yazıları ters çıkmaz (Foto + Video)",
+            subtitle = "Kapalıyken tişört ve tabela yazıları ters çıkmaz (Foto + Video)",
             initial = settings.frontMirror,
             requiresRebind = true
         ) { settings.frontMirror = it }
 
-        // ==================== 4. SNAPDRAGON 8 ELITE & SİSTEM ====================
-        addSectionHeader("SNAPDRAGON 8 ELITE (SM8750-AC) & SİSTEM")
+        // ==================== 4. SNAPDRAGON İŞLEMCİ PROFİLİ & SİSTEM ====================
+        addSectionHeader("SNAPDRAGON İŞLEMCİ PROFİLİ & SİSTEM")
 
         addSegmentRow(
-            title = "Oryon V2 İşlemci & Pil Profili",
-            subtitle = "2 çekirdek daima 120Hz arayüze ayrılır; işleme hızını ve ısınmayı dengeler",
+            title = "Snapdragon İşlemci Profili",
+            subtitle = "Oryon V2 çekirdek dağılımı ve ısınma/hız dengesi",
             options = listOf("Pil (3 Çek.)", "Dengeli (5)", "Oryon Max (6)"),
             initialIdx = settings.perfProfile
         ) {
@@ -527,14 +388,13 @@ object M3eSettingsSheet {
         ) { settings.highRefresh120Hz = it }
 
         addToggleRow(
-            title = "Dokunsal Geri Bildirim (Haptic)",
+            title = "Dokunsal Geri Bildirim",
             subtitle = "Deklanşör ve lens geçişlerinde hassas titreşim tepkisi",
             initial = settings.hapticFeedback
         ) { settings.hapticFeedback = it }
 
-
-        // ==================== 5. ROOT PROVISUAL & QUALCOMM CAMX (ÇİFT MODLU) ====================
-        addSectionHeader("ROOT PROVISUAL & CAMX (MAGISK / KERNELSU)")
+        // ==================== 5. ROOT PROVISUAL & CAMX ====================
+        addSectionHeader("ROOT PROVISUAL & CAMX")
 
         val rootStatusCard = TextView(activity).apply {
             val activeNow = RootPrivilegedCameraBridge.isActive(settings)
@@ -564,7 +424,7 @@ object M3eSettingsSheet {
 
         addToggleRow(
             title = "Root ProVisual & Aux Lens Kilidi Açıcı",
-            subtitle = "Root varsa yardımcı lens beyaz listesi & sistem optimizasyonlarını açar; rootsuzda sessizce pas geçer",
+            subtitle = "Root varsa yardımcı lens beyaz listesi ve sistem optimizasyonlarını açar",
             initial = settings.rootProModeEnabled,
             requiresRebind = true
         ) { enabled ->
@@ -574,14 +434,14 @@ object M3eSettingsSheet {
 
         addToggleRow(
             title = "SessionParameters MCTF 3DNR & Vendor Tag",
-            subtitle = "SessionConfiguration içine enableMCTFwithReferenceFrame=1 ve Samsung Live HDR anahtarlarını enjekte eder",
+            subtitle = "SessionConfiguration içine enableMCTFwithReferenceFrame=1 anahtarını enjekte eder",
             initial = settings.rootVendorTagInjection,
             requiresRebind = true
         ) { settings.rootVendorTagInjection = it }
 
         addToggleRow(
-            title = "Oryon V2 İşlemci Önceliği (Burst & 4K60)",
-            subtitle = "Root ile Burst MFNR ve 4K60 kaydında işlem önceliğini artırır; kare düşüşünü ve gecikmeyi azaltır",
+            title = "Oryon V2 İşlemci Önceliği",
+            subtitle = "Root ile Burst ve 4K60 kaydında işlem önceliğini artırır",
             initial = settings.rootOryonBoost
         ) { settings.rootOryonBoost = it }
 
@@ -606,25 +466,25 @@ object M3eSettingsSheet {
             diagBtn,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = M3eTheme.dp(activity, 4)
-                bottomMargin = M3eTheme.dp(activity, 6)
+                bottomMargin = M3eTheme.dp(activity, 8)
             }
         )
 
-        // Sıfırlama düğmesi
-        val resetBtn = TextView(activity).apply {
-            text = "Tüm Ayarları Varsayılana Sıfırla"
-            textSize = 12.5f
+        // ==================== EN ALT: TÜM VERİLERİ VE ÖNBELLEĞİ SİL & YENİDEN BAŞLAT ====================
+        val wipeRestartBtn = TextView(activity).apply {
+            text = "Tüm Verileri ve Önbelleği Sil & Uygulamayı Yeniden Başlat"
+            textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(M3eTheme.VIDEO_RED)
             gravity = Gravity.CENTER
             background = M3eTheme.roundedRect(activity, Color.parseColor("#22FF453A"), 14, Color.parseColor("#44FF453A"), 1)
-            setPadding(0, M3eTheme.dp(activity, 11), 0, M3eTheme.dp(activity, 11))
-            setOnClickListener { confirmAndReset(dialog) }
+            setPadding(M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 12))
+            setOnClickListener { confirmWipeAndRestart(dialog) }
         }
         content.addView(
-            resetBtn,
+            wipeRestartBtn,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = M3eTheme.dp(activity, 12)
+                topMargin = M3eTheme.dp(activity, 10)
                 bottomMargin = M3eTheme.dp(activity, 6)
             }
         )

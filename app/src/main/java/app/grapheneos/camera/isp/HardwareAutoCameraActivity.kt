@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz29"
+        private const val TAG = "M3eHardwareFaz30"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -2385,8 +2385,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 bmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 98), baos)
                                 bmp.recycle()
                                 bmp = null
-                                val prefix = if (isFront) "S25U_FRONT_PRO" else "S25U_PRO"
-                                val label = if (wasDenoised) "12MP Pro Detay + Temiz" else "12MP Pro Detay"
+                                val prefix = if (isFront) "S25U_FRONT_CLEAN" else "S25U_PRO"
+                                val label = if (isFront) "Ön 12MP Gren Temiz" else "12MP Pro Detay"
                                 saveJpegBytesToGallery(baos.toByteArray(), "${prefix}_$ts.jpg", label)
                             }
                         } catch (t: Throwable) {
