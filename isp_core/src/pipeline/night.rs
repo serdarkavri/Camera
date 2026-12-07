@@ -191,7 +191,7 @@ impl NightSession {
         }
 
         if cnt > 120 && cur_sum > 1e-4 {
-            ((ref_sum / cur_sum) as f32).clamp(0.32, 3.20)
+            ((ref_sum / cur_sum) as f32).clamp(0.22, 5.50)
         } else {
             1.0
         }
@@ -517,12 +517,12 @@ impl NightSession {
                             let motion_w = 1.0 / (1.0 + u * u * u * u);
 
                             let pix_w = if is_truly_underexposed {
-                                // HDR modunda parlak alan kurtarma: yumuşak smoothstep geçiş (0.76 -> 0.96)
+                                // HDR modunda güçlü & pürüzsüz parlak alan kurtarma (-2.2 EV kareden kapı/pencere dokusunu kurtar)
                                 let ref_max = rru.max(rgu).max(rbu) as f32 / 255.0;
                                 let cur_max = cru.max(cgu).max(cbu) as f32 / 255.0;
-                                let hi_blend = smoothstep(0.76, 0.96, ref_max) * (1.0 - smoothstep(0.92, 0.99, cur_max));
+                                let hi_blend = smoothstep(0.68, 0.94, ref_max) * (1.0 - smoothstep(0.90, 0.99, cur_max));
                                 let exp_w = smooth_well_exposed(cru, cgu, cbu);
-                                stab_w * (motion_w * exp_w + hi_blend * 2.4)
+                                stab_w * (motion_w * exp_w + hi_blend * 6.5)
                             } else {
                                 // Gece / Selfie / Telefoto: saf, tertemiz zamansal gürültü azaltma
                                 stab_w * motion_w
@@ -591,14 +591,15 @@ impl NightSession {
             });
             let smooth_luma = box_blur_2d(&base_luma, bw, bh, 5, 2);
 
-            // 7. Mod bazlı doğal dinamik aralık & parlama korumalı ton eşleme
-            //    (mode 0: Gece, mode 1: HDR, mode 2: Telefoto, mode 3: Selfie Gece)
-            let (shadow_lift, hi_compress, sky_floor, detail_gain) = match mode {
-                0 => (0.34f32, 0.52f32, 0.010f32, 0.40f32), // Gece: canlı kontrast + gölge aç + sıfır sis
-                1 => (0.30f32, 0.72f32, 0.004f32, 0.32f32), // HDR+
-                3 => (0.18f32, 0.38f32, 0.008f32, 0.26f32), // Selfie Gece: net cilt + doğal kontrast
-                _ => (0.12f32, 0.42f32, 0.005f32, 0.36f32), // Telefoto
+            // 7. Mod bazlı kesin sınırlı (Bounded) HDR+ Ton Eşleme + Derin Siyah Tabanı
+            //    (mode 0: Gece, mode 1: HDR+, mode 2: 3x/5x Telefoto 3-Kare, mode 3: Selfie Gece)
+            let (shadow_lift, white_point, toe_strength, sky_floor, detail_gain) = match mode {
+                0 => (0.30f32, 3.2f32, 0.009f32, 0.014f32, 0.38f32), // Gece: derin siyah gökyüzü + temiz gölge
+                1 => (0.24f32, 4.6f32, 0.008f32, 0.012f32, 0.30f32), // HDR+: kapı/pencere SIFIR patlama + derin siyahlar
+                3 => (0.16f32, 2.8f32, 0.007f32, 0.010f32, 0.24f32), // Selfie Gece: doğal cilt + kontrast
+                _ => (0.06f32, 2.6f32, 0.011f32, 0.014f32, 0.32f32), // 3x/5x Telefoto: sütlü gri YOK, net 3D kontrast!
             };
+            let inv_w2 = 1.0 / (white_point * white_point);
 
             let mut mapped_rgb = vec![0u8; pixels * 3];
             let bx_scale = (bw - 1) as f32 / (w - 1).max(1) as f32;
@@ -659,15 +660,37 @@ impl NightSession {
                             y_val = (y_val - sub).max(0.0);
                         }
 
-                        // Pürüzsüz yerel dinamik aralık (gökyüzü derin siyah, orta gölgeler açık, parlaklar kontrollü)
-                        let sky_gate = smoothstep(sky_floor, sky_floor * 4.5 + 0.008, y_val);
-                        let shadow_boost = 1.0 + shadow_lift * (1.0 - smoothstep(0.02, 0.28, local_y)) * sky_gate;
-                        let hi_tame = 1.0 - 0.22 * smoothstep(0.45, 1.20, local_y);
-                        let gain = shadow_boost * hi_tame;
+                        // Pürüzsüz yerel dinamik aralık:
+                        // - Zifiri siyahlar (<sky_floor) açılmaz -> siyah deri/gökyüzü sütlü gri olmaz!
+                        // - Orta-karanlık bölgeler yumuşakça açılır; parlak kapı/pencere bölgesi (local_y > 0.42) bastırılır.
+                        let sky_gate = smoothstep(sky_floor, sky_floor * 4.0 + 0.016, y_val);
+                        let shadow_boost = 1.0 + shadow_lift * (1.0 - smoothstep(0.025, 0.24, local_y)) * sky_gate;
+                        let hi_tame = if mode == 1 {
+                            1.0 - 0.34 * smoothstep(0.38, 1.35, local_y)
+                        } else {
+                            1.0 - 0.22 * smoothstep(0.45, 1.25, local_y)
+                        };
+                        let y_adj = y_val * shadow_boost * hi_tame;
 
-                        let y_adj = y_val * gain;
-                        // Renk koruyucu parlaklık sıkıştırması (highlight roll-off)
-                        let mapped_y = (y_adj * (1.0 + y_adj * 0.12)) / (1.0 + y_adj * hi_compress);
+                        // Derin siyah tabanı (Deep-Black Toe): koyu siyah kıyafetleri puslu griden kurtarır
+                        let toe_y = if y_adj < 0.08 {
+                            let blend = 1.0 - smoothstep(0.02, 0.08, y_adj);
+                            y_adj * (1.0 - blend * (toe_strength / (y_adj + toe_strength)))
+                        } else {
+                            y_adj
+                        };
+
+                        // Kesin Sınırlı Reinhard-Extended HDR Ton Eğrisi:
+                        // y=2.5 (parlak kapı/güneş) -> sRGB 231 (ASLA 255 beyaza patlamaz!)
+                        let mapped_y = if mode == 1 || toe_y > 0.45 {
+                            let num = toe_y * (1.0 + toe_y * inv_w2);
+                            let den = 1.0 + toe_y;
+                            (num / den).clamp(0.0, 0.996)
+                        } else {
+                            let num = toe_y * (1.0 + toe_y * 0.10);
+                            let den = 1.0 + toe_y * 0.65;
+                            (num / den).clamp(0.0, 0.996)
+                        };
                         let sc = if y_val > 1e-5 { mapped_y / y_val } else { 1.0 };
 
                         let mut mr = r * sc;
@@ -754,13 +777,25 @@ impl NightSession {
                         let detail = y_c - smooth_y;
 
                         let sharp_y = if mode == 3 && skin_w > 0.35 {
-                            // Selfie Gece: göz, kaş, sakal ve doğal gözenek dokusunu koru; aşırı suluboya yapma
                             if detail.abs() > 3.0 {
                                 (y_c + (detail * 0.28).clamp(-12.0, 12.0)).clamp(0.0, 255.0)
                             } else {
                                 (y_c * 0.86 + smooth_y * 0.14).clamp(0.0, 255.0)
                             }
-                        } else if detail.abs() > 2.5 && y_c > 12.0 {
+                        } else if mode == 2 || mode == 1 {
+                            // 3x/5x Telefoto & HDR+: düz duvar ve koyu deri gürültüsünü temizle,
+                            // gerçek kenarları (etiket, dikiş, ızgara, kapı kasası) cam gibi keskinleştir!
+                            let abs_d = detail.abs();
+                            let noise_gate = if y_c < 90.0 { 4.2 } else { 3.2 };
+                            if abs_d > noise_gate && y_c > 16.0 {
+                                (y_c + (detail * detail_gain).clamp(-14.0, 14.0)).clamp(0.0, 255.0)
+                            } else if abs_d < noise_gate * 0.85 {
+                                let clean_w = if y_c < 90.0 { 0.42 } else { 0.28 };
+                                (y_c * (1.0 - clean_w) + smooth_y * clean_w).clamp(0.0, 255.0)
+                            } else {
+                                y_c
+                            }
+                        } else if detail.abs() > 2.8 && y_c > 14.0 {
                             (y_c + (detail * detail_gain).clamp(-16.0, 16.0)).clamp(0.0, 255.0)
                         } else {
                             y_c

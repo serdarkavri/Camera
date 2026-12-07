@@ -854,12 +854,20 @@ pub fn enhance_pro_clarity_in_place(
                         1.0
                     };
 
-                    let y_adj = yv * clarity_mult * shadow_mult;
+                    let y_raw = yv * clarity_mult * shadow_mult;
 
-                    // Yumuşak Highlight Roll-Off (0.58 üzeri parlak tonları patlatmadan ipek gibi sönümle)
-                    let y_out = if y_adj > 0.58 {
-                        let excess = y_adj - 0.58;
-                        0.58 + excess / (1.0 + excess * hi_shoulder)
+                    // Derin Siyah Tabanı (Deep-Black Toe): siyah deri ve koyu gölgeler sütlü griye dönmez!
+                    let y_adj = if y_raw < 0.06 {
+                        let blend = 1.0 - smoothstep(0.015, 0.06, y_raw);
+                        y_raw * (1.0 - blend * (0.008 / (y_raw + 0.008)))
+                    } else {
+                        y_raw
+                    };
+
+                    // Kesin Sınırlı Yumuşak Highlight Roll-Off (0.52 üzeri parlak tonları patlatmadan sönümle)
+                    let y_out = if y_adj > 0.52 {
+                        let excess = y_adj - 0.52;
+                        0.52 + (0.475 * excess) / (0.475 + excess * (0.85 + hi_shoulder * 0.45))
                     } else {
                         y_adj
                     };
@@ -943,9 +951,12 @@ pub fn enhance_pro_clarity_in_place(
                 let detail = yc - avg4;
                 let abs_d = detail.abs();
 
-                // Sadece gerçek yapısal kenarları keskinleştir (düşük ışık gürültüsünü abartma)
-                let boost = if abs_d > 3.6 && abs_d < 26.0 && yc > 22.0 && yc < 242.0 {
+                // Gerçek yapısal kenarlara temiz 3D netlik ver; koyu düz bölgelerdeki kumlanmayı nazikçe bastır
+                let boost = if abs_d > 3.8 && abs_d < 26.0 && yc > 24.0 && yc < 242.0 {
                     (detail * 0.24).clamp(-10.0, 10.0)
+                } else if yc < 85.0 && abs_d < 3.2 {
+                    // Koyu duvar ve siyah deri üzerindeki ince sensör kumlanmasını kenarları bozmadan yumuşat
+                    -detail * 0.30
                 } else {
                     0.0
                 };

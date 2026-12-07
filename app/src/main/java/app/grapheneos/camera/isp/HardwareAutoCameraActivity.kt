@@ -52,6 +52,7 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -93,7 +94,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz11"
+        private const val TAG = "M3eHardwareFaz12"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -250,6 +251,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     @Volatile
     private var isHighFlareScene: Boolean = false
 
+    @Volatile
+    private var isBacklitHdrScene: Boolean = false
+
+    private var isRestoringZoomOnResume: Boolean = false
+
     private var lastLumaAnalyzeMs: Long = 0L
     private var lastVideoTuningLowLight: Boolean = false
     private var lastVideoTuningHighFlare: Boolean = false
@@ -341,23 +347,27 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         liveBrightSpikeRatio = liveBrightSpikeRatio * 0.65f + spikeRatio * 0.35f
         val lowNow = liveSceneLuma < 62f
         val flareNow = lowNow && liveBrightSpikeRatio > 0.010f
+        // Ters ışık / yüksek dinamik aralık sahnesi: karanlık/normal odada patlayan kapı, pencere veya gökyüzü
+        val backlitNow = liveBrightSpikeRatio > 0.024f && liveSceneLuma < 142f
 
         if (proToolsOn) {
             liveHistBuf.rewind()
             liveHistBuf.get(liveHistCopy)
             liveGridBuf.rewind()
             liveGridBuf.get(liveGridCopy)
-            // PixelCopy zaten ekran yönelimindedir (0 derece, aynalanmamış)
             viewfinderOverlay.updateAnalysis(liveHistCopy, liveGridCopy, 0, false)
         }
 
-        if (lowNow != isLowLightScene || flareNow != isHighFlareScene || lastHighlightGuardAppliedLowLight != lowNow) {
+        if (lowNow != isLowLightScene || flareNow != isHighFlareScene ||
+            backlitNow != isBacklitHdrScene || lastHighlightGuardAppliedLowLight != lowNow
+        ) {
             isLowLightScene = lowNow
             isHighFlareScene = flareNow
+            isBacklitHdrScene = backlitNow
             lastHighlightGuardAppliedLowLight = lowNow
             runOnUiThread {
                 updateLiveLowLightUi(lowNow, flareNow)
-                adjustAdaptiveHighlightGuardEv(lowNow)
+                adjustAdaptiveHighlightGuardEv(lowNow && !backlitNow)
             }
         }
     }
@@ -463,6 +473,21 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         updateHorizonSensorState()
         M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
         updateMotionSensorState()
+
+        // Uygulamadan çıkıp geri dönüldüğünde kamera HAL'ın zoom'u 1x'e sıfırlamasını engelle:
+        // Seçili 3x / 5x / .6x lensi donanıma kesin olarak geri uygula!
+        if (camera != null && lensFacing == CameraSelector.LENS_FACING_BACK) {
+            isRestoringZoomOnResume = true
+            applyLogicalZoomInstant(selectedZoom)
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed && camera != null && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    applyLogicalZoomInstant(selectedZoom)
+                    refreshLensChips()
+                    syncHardwareCapabilities()
+                }
+                isRestoringZoomOnResume = false
+            }, 260L)
+        }
     }
 
     override fun onPause() {
@@ -630,7 +655,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
-        if (lowLight) {
+        if (isBacklitHdrScene && photoSubMode == PhotoSubMode.PHOTO && lensFacing == CameraSelector.LENS_FACING_BACK) {
+            stabilityPill.visibility = View.VISIBLE
+            stabilityDot.background = M3eTheme.circle(this, M3eTheme.SWITCH_ACTIVE)
+            stabilityText.text = "Ters Işık • Oto HDR+ Hazır"
+        } else if (lowLight) {
             stabilityPill.visibility = View.VISIBLE
             stabilityDot.background = M3eTheme.circle(this, M3eTheme.RAW_ACCENT)
             stabilityText.text = when {
@@ -1282,6 +1311,28 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
             }
+            // Donanım kamera oturumu her yeniden açıldığında (arka plandan dönüş dahil)
+            // seçili lensi (ör. 3x) kesin olarak uygula; çip ile gerçek lens ASLA ayrışmaz!
+            camera?.let { boundCam ->
+                boundCam.cameraInfo.cameraState.observe(this) { state ->
+                    if (state.type == CameraState.Type.OPEN && lensFacing == CameraSelector.LENS_FACING_BACK) {
+                        val actualZ = boundCam.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f
+                        val expectedZ = resolveLogicalOpticalTarget(selectedZoom, boundCam)
+                        if (abs(actualZ - expectedZ) > 0.12f) {
+                            boundCam.cameraControl.setZoomRatio(expectedZ)
+                        }
+                    }
+                }
+                boundCam.cameraInfo.zoomState.observe(this) { zState ->
+                    if (!isRestoringZoomOnResume && lensFacing == CameraSelector.LENS_FACING_BACK && zState != null) {
+                        val expectedZ = resolveLogicalOpticalTarget(selectedZoom, boundCam)
+                        if (abs(zState.zoomRatio - expectedZ) > 0.25f) {
+                            // Donanım zoom'u dışarıdan sıfırlandıysa seçili lensi geri yükle
+                            boundCam.cameraControl.setZoomRatio(expectedZ)
+                        }
+                    }
+                }
+            }
             syncHardwareCapabilities()
             if (boundPhysicalCameraId == null) {
                 applyLogicalZoomInstant(selectedZoom)
@@ -1323,7 +1374,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             photoSubMode == PhotoSubMode.NIGHT -> "Gece • Hibrit 5-Kare Anti-Flare"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • 3-Kare Dinamik Aralık"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
-            selectedZoom >= 1.8f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} ProVisual"
+            selectedZoom >= 2.5f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Tele-Füzyon"
+            selectedZoom >= 1.8f -> "Fotoğraf • 2x ProVisual"
             resolutionTier == ResolutionTier.MP_200 -> if (native200MpSpec != null) "200MP • Sensör Ultra-HD" else "200MP→48MP • Rust MFSR"
             resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
             else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual"
@@ -1356,19 +1408,22 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun applyLogicalZoomInstant(requestedZoom: Float) {
-        val cam = camera ?: return
+    private fun resolveLogicalOpticalTarget(requestedZoom: Float, cam: Camera): Float {
         val zState = cam.cameraInfo.zoomState.value
         val minZ = zState?.minZoomRatio ?: 0.6f
         val maxZ = zState?.maxZoomRatio ?: 10.0f
-
-        val opticalTarget = when {
+        return when {
             requestedZoom < 0.85f -> minZ.coerceAtMost(1.0f)
-            abs(requestedZoom - 2.0f) < 0.12f -> 2.0f.coerceIn(minZ, maxZ)
-            abs(requestedZoom - 3.0f) < 0.12f -> 3.05f.coerceIn(minZ, maxZ)
-            abs(requestedZoom - 5.0f) < 0.12f -> 5.05f.coerceIn(minZ, maxZ)
+            abs(requestedZoom - 2.0f) < 0.15f -> 2.0f.coerceIn(minZ, maxZ)
+            abs(requestedZoom - 3.0f) < 0.18f -> 3.10f.coerceIn(minZ, maxZ)
+            abs(requestedZoom - 5.0f) < 0.18f -> 5.10f.coerceIn(minZ, maxZ)
             else -> requestedZoom.coerceIn(minZ, maxZ)
         }
+    }
+
+    private fun applyLogicalZoomInstant(requestedZoom: Float) {
+        val cam = camera ?: return
+        val opticalTarget = resolveLogicalOpticalTarget(requestedZoom, cam)
         cam.cameraControl.setZoomRatio(opticalTarget)
     }
 
@@ -1504,7 +1559,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
             PhotoSubMode.HDR -> captureRustMultiFrameFusion(
-                evSchedule = listOf(-1.2f, 0.0f, 0.6f),
+                evSchedule = listOf(-2.2f, 0.0f, 0.8f),
                 rustMode = RustComputationalBridge.MODE_DAY_HDR,
                 prefix = "S25U_HDR",
                 uiTitle = "HDR+",
@@ -1651,6 +1706,42 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             } else {
                 captureDirectHardwarePhoto()
             }
+            return
+        }
+
+        // 1) Ters Işık Oto HDR+: Kapı/pencere patlamasını Fotoğraf modunda da kaynağında engelle!
+        if (lensFacing == CameraSelector.LENS_FACING_BACK &&
+            resolutionTier == ResolutionTier.MP_12 &&
+            isBacklitHdrScene &&
+            settings.autoLowLightProtection &&
+            RustComputationalBridge.isNativeReady
+        ) {
+            captureRustMultiFrameFusion(
+                evSchedule = listOf(-2.0f, 0.0f),
+                rustMode = RustComputationalBridge.MODE_DAY_HDR,
+                prefix = "S25U_AUTOHDR",
+                uiTitle = "Oto HDR+",
+                useGyroWait = false,
+                useSelfieLight = false
+            )
+            return
+        }
+
+        // 2) 3x / 5x Telefoto 3-Kare ZSL Füzyon: Sabit 0.0 EV (sıfır AE gecikmesi),
+        //    64x64 karo hizalama + derin siyah tabanı + duvar/deri gürültü temizliği!
+        if (lensFacing == CameraSelector.LENS_FACING_BACK &&
+            resolutionTier == ResolutionTier.MP_12 &&
+            selectedZoom >= 2.5f &&
+            RustComputationalBridge.isNativeReady
+        ) {
+            captureRustMultiFrameFusion(
+                evSchedule = listOf(0.0f, 0.0f, 0.0f),
+                rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
+                prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
+                uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",
+                useGyroWait = false,
+                useSelfieLight = false
+            )
             return
         }
 
