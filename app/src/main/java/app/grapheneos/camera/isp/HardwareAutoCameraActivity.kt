@@ -100,7 +100,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz16"
+        private const val TAG = "M3eHardwareFaz17"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -857,6 +857,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
      * - Oto Düşük Işık Koruması kapalıysa sabit FPS kilidi (selectedFps..selectedFps) uygular.
      */
     private fun pickAdaptiveVideoFpsRange(targetFps: Int): Range<Int> {
+        val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+        // FAZ 17: Ön kamerada OIS olmadığı için 30fps'te 15-20fps'e düşmek dönerken şiddetli
+        // hareket bulanıklığı (motion smear) oluşturur -> ön kamera 30fps'te sabit 30..30 kilitlenir!
+        if (isFront && targetFps <= 30) {
+            return Range(targetFps, targetFps)
+        }
         if (!settings.autoLowLightProtection || targetFps <= 24) {
             return Range(targetFps, targetFps)
         }
@@ -872,8 +878,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 if (chars.get(CameraCharacteristics.LENS_FACING) != targetFacing) continue
                 val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: continue
                 if (targetFps == 30) {
+                    ranges.firstOrNull { it.lower in 24..24 && it.upper == 30 }?.let { return it }
                     ranges.firstOrNull { it.lower in 20..24 && it.upper == 30 }?.let { return it }
-                    ranges.firstOrNull { it.lower in 15..19 && it.upper == 30 }?.let { return it }
                     ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
                 } else if (targetFps >= 60) {
                     ranges.firstOrNull { it.lower == 30 && it.upper == 60 }?.let { return it }
@@ -907,7 +913,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun supportsVideoHlg10Bit(provider: ProcessCameraProvider): Boolean {
-        if (!settings.videoHdr10Bit || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val hdrAllowedForLens = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+            settings.frontVideoHdr10
+        } else {
+            settings.videoHdr10Bit
+        }
+        if (!hdrAllowedForLens || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         return try {
             val camInfo = resolveTargetCameraInfo(provider) ?: return false
             val previewSupports = camInfo
@@ -1193,9 +1204,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 val targetBitrate = if (settings.videoHighBitrate) {
                     when {
                         use4kVideo && selectedFps >= 60 -> 60_000_000
-                        use4kVideo -> 44_000_000
-                        selectedFps >= 60 -> 26_000_000
-                        else -> 18_000_000
+                        use4kVideo -> 48_000_000
+                        selectedFps >= 60 -> 28_000_000
+                        else -> 22_000_000
                     }
                 } else {
                     when {
@@ -1309,38 +1320,45 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
                 capExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
                 )
-                capExt.setCaptureRequestOption(
-                    CaptureRequest.EDGE_MODE,
-                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                )
-                capExt.setCaptureRequestOption(
-                    CaptureRequest.NOISE_REDUCTION_MODE,
-                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                )
-                capExt.setCaptureRequestOption(
-                    CaptureRequest.SHADING_MODE,
-                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
-                )
-                capExt.setCaptureRequestOption(
-                    CaptureRequest.HOT_PIXEL_MODE,
-                    CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
-                )
-                capExt.setCaptureRequestOption(
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    capExt.setCaptureRequestOption(
-                        CaptureRequest.DISTORTION_CORRECTION_MODE,
-                        CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
-                    )
-                }
                 if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.EDGE_MODE,
+                        CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.NOISE_REDUCTION_MODE,
+                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.SHADING_MODE,
+                        CaptureRequest.SHADING_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.HOT_PIXEL_MODE,
+                        CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.DISTORTION_CORRECTION_MODE,
+                            CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                        )
+                    }
                     capExt.setCaptureRequestOption(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                } else {
+                    // FAZ 17: Ön kamerada (12MP küçük sensör) EDGE/NR HIGH_QUALITY zorlaması pürüzlü aşırı
+                    // keskinleştirme + yamalı cilt oluşturduğu için Samsung ProVisual doğal ön kamera akışı korunur!
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AWB_MODE,
+                        CaptureRequest.CONTROL_AWB_MODE_AUTO
                     )
                 }
 
@@ -1422,7 +1440,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
 
         val engineTag = when {
-            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps${if (activeVideoIsHdr10) " HDR10" else ""} • ${audioFocusProfile.shortLabel}"
+            isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps${if (activeVideoIsHdr10) " HDR10" else if (lensFacing == CameraSelector.LENS_FACING_FRONT) " Doğal SDR" else ""} • ${audioFocusProfile.shortLabel}"
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
@@ -1433,6 +1451,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             selectedZoom >= 1.8f -> "Fotoğraf • 2x ProVisual"
             resolutionTier == ResolutionTier.MP_200 -> if (native200MpSpec != null) "200MP • Sensör Ultra-HD" else "200MP→48MP • Rust MFSR"
             resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontNaturalSkinRefine -> "Ön Kamera • 12MP Doğal Doku"
             else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual"
         }
         statusText.text = engineTag
@@ -1801,6 +1820,61 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",
                 useGyroWait = false,
                 useSelfieLight = false
+            )
+            return
+        }
+
+        // FAZ 17: Ön Kamera Doğal Cilt & Mikro-Doku İyileştirici (Sıfır Plastik, %98 Kayıt)
+        if (lensFacing == CameraSelector.LENS_FACING_FRONT &&
+            settings.frontNaturalSkinRefine &&
+            RustComputationalBridge.isNativeReady
+        ) {
+            isCapturingPhoto = true
+            shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+            shutterRing.startProcessingSpin()
+            statusText.text = "Ön Kamera • Doğal Cilt Dokusu..."
+
+            cap.takePicture(
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        deactivateSelfieIllumination()
+                        val bmp = decodeOrientedBitmap(image)
+                        processingExecutor.execute {
+                            try {
+                                val w = bmp.width
+                                val h = bmp.height
+                                val directBuf = ByteBuffer.allocateDirect(w * h * 4)
+                                bmp.copyPixelsToBuffer(directBuf)
+                                directBuf.rewind()
+                                RustComputationalBridge.enhanceFrontSkinNaturalInPlace(directBuf, w, h)
+                                directBuf.rewind()
+                                bmp.copyPixelsFromBuffer(directBuf)
+                                val baos = ByteArrayOutputStream()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 98), baos)
+                                bmp.recycle()
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                saveJpegBytesToGallery(baos.toByteArray(), "S25U_FRONT_$ts.jpg", "Ön Doğal Doku")
+                            } catch (t: Throwable) {
+                                bmp.recycle()
+                                Log.e(TAG, "Ön kamera doğal doku işleme hatası", t)
+                                runOnUiThread {
+                                    isCapturingPhoto = false
+                                    shutterRing.stopAndHide()
+                                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                                    statusText.text = "Ön kamera işleme hatası"
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        deactivateSelfieIllumination()
+                        isCapturingPhoto = false
+                        shutterRing.stopAndHide()
+                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    }
+                }
             )
             return
         }

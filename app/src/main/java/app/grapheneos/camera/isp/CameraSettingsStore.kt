@@ -15,10 +15,10 @@ class CameraSettingsStore(context: Context) {
 
     init {
         // Faz 16 kurulduğunda eski üst üste binen bozuk ayarları tek seferlik kusursuz varsayılanlara geçir
-        if (prefs.getInt("settings_schema_version", 0) < 16) {
+        if (prefs.getInt("settings_schema_version", 0) < 17) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 16)
+                .putInt("settings_schema_version", 17)
                 .apply()
         }
     }
@@ -133,12 +133,22 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("front_video_eis", false)
         set(v) = prefs.edit().putBoolean("front_video_eis", v).apply()
 
+
+    // --- 7. Faz 17 Ön Kamera Doğal Cilt Dokusu & Zengin SDR Video ---
+    var frontNaturalSkinRefine: Boolean
+        get() = prefs.getBoolean("front_natural_skin", true) // Varsayılan AÇIK: pürüzlü aşırı keskinliği ve renk lekesini temizler
+        set(v) = prefs.edit().putBoolean("front_natural_skin", v).apply()
+
+    var frontVideoHdr10: Boolean
+        get() = prefs.getBoolean("front_video_hdr10", false) // Varsayılan KAPALI: ön kamerada soluk yeşilimsi HLG yerine zengin doğal SDR!
+        set(v) = prefs.edit().putBoolean("front_video_hdr10", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 16)
+            .putInt("settings_schema_version", 17)
             .apply()
     }
 }

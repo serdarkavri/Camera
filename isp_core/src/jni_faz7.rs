@@ -4,8 +4,8 @@ use crate::pipeline::raw_hdr_merge::RawHdrSession;
 use crate::pipeline::super_res::SuperResSession;
 use crate::pipeline::perf::set_performance_profile;
 use crate::pipeline::portrait::{
-    apply_edge_aware_portrait_bokeh, enhance_dynamic_range_pro, enhance_pro_clarity_in_place,
-    enhance_telephoto_clarity,
+    apply_edge_aware_portrait_bokeh, enhance_dynamic_range_pro, enhance_front_skin_natural_in_place,
+    enhance_pro_clarity_in_place, enhance_telephoto_clarity,
 };
 use jni::objects::{JByteBuffer, JClass};
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -583,6 +583,34 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_su
     let ok = session.finalize_2x_to_nv21(out_slice);
     drop(session);
     if ok {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+// ==================== FAZ 17: FRONT CAMERA NATURAL SKIN & MICRO-TEXTURE ====================
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_enhanceFrontSkinNaturalInPlace(
+    env: JNIEnv,
+    _class: JClass,
+    rgba_buf: JByteBuffer,
+    width: jint,
+    height: jint,
+) -> jboolean {
+    if width < 32 || height < 32 {
+        return JNI_FALSE;
+    }
+    let ptr = match env.get_direct_buffer_address(&rgba_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&rgba_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    if enhance_front_skin_natural_in_place(slice, width as usize, height as usize) {
         JNI_TRUE
     } else {
         JNI_FALSE

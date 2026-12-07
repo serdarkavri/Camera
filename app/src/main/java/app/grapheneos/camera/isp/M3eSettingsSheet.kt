@@ -421,11 +421,24 @@ object M3eSettingsSheet {
         ) { settings.audioFocusProfile = it }
 
         addToggleRow(
-            title = "10-bit HDR Video (HLG)",
-            subtitle = "Samsung ProVisual 10-bit HDR: ters ışıkta kapı patlamasını ve renk kaymasını önler",
+            title = "Ön Kamera Doğal Cilt & Doku (Rust)",
+            subtitle = "Sıfır plastik: aşırı keskin sakal/gözenek halkasını ve gölge renk lekelerini temizler",
+            initial = settings.frontNaturalSkinRefine
+        ) { settings.frontNaturalSkinRefine = it }
+
+        addToggleRow(
+            title = "Arka Kamera 10-bit HDR Video (HLG)",
+            subtitle = "Arka kamerada Samsung ProVisual 10-bit HDR (ön kamera zengin doğal SDR kalır)",
             initial = settings.videoHdr10Bit,
             requiresRebind = true
         ) { settings.videoHdr10Bit = it }
+
+        addToggleRow(
+            title = "Ön Kamera 10-bit HLG Video",
+            subtitle = "Kapalıyken ön video soluk/yeşilimsi HLG yerine canlı doğal ten ve yüksek kontrast verir",
+            initial = settings.frontVideoHdr10,
+            requiresRebind = true
+        ) { settings.frontVideoHdr10 = it }
 
         addToggleRow(
             title = "Ön Kamera Video EIS (Kırpmalı)",

@@ -126,4 +126,7 @@ object RustComputationalBridge {
     external fun superResFinalize2xAndFree(handle: Long, outRgba2xBuffer: ByteBuffer): Boolean
     external fun superResAbortSession(handle: Long)
     external fun superResFinalize2xToNv21AndFree(handle: Long, outNv212xBuffer: ByteBuffer): Boolean
+
+    // Faz 17: Front Camera Natural Skin & Oversharpen-Halo Taming (Zero Plastic Blur)
+    external fun enhanceFrontSkinNaturalInPlace(rgbaBuffer: ByteBuffer, width: Int, height: Int): Boolean
 }

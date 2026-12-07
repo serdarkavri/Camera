@@ -994,3 +994,208 @@ pub fn enhance_pro_clarity_in_place(
     true
 }
 
+
+/// FAZ 17: Ön Kamera Doğal Cilt & Mikro-Doku İyileştirici (Sıfır Plastik, Sıfır Pürüzlü Aşırı-Keskinlik):
+/// - Küçük 12MP ön sensörde oluşan sert 1px aşırı keskinleştirme halkalarını (sakal/gözenek kırıntısı)
+///   yalnızca yüksek genlikli dijital çınlama eşiğinin üzerinde (>13.5) nazikçe yumuşatır.
+/// - Orta-ince gerçek cilt gözenekleri, kirpik ve kaş tellerine ASLA bulanıklık uygulamaz.
+/// - Gölgedeki cilt renk lekelenmelerini (chroma blotch) parlaklık detayına dokunmadan temizler.
+/// - Sıcak iç mekan ampul sarılığını nazikçe nötrleyip alın/yanak parlama noktalarını doğal 3D tonda tutar.
+pub fn enhance_front_skin_natural_in_place(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+) -> bool {
+    let pixels = width * height;
+    if width < 32 || height < 32 || rgba.len() < pixels * 4 {
+        return false;
+    }
+
+    let s2l = srgb_to_linear_lut();
+    let l2s = linear_to_srgb_lut();
+
+    get_isp_pool().install(|| {
+        // 1. 1/8 ölçekte nötr yüzeylerden sıcak iç mekan AWB kaymasını ölç
+        let bw = (width / 8).max(16);
+        let bh = (height / 8).max(16);
+        let mut neutral_r = 0.0f64;
+        let mut neutral_g = 0.0f64;
+        let mut neutral_b = 0.0f64;
+        let mut neutral_cnt = 0u64;
+
+        for by in 0..bh {
+            let sy = (by * 8).min(height - 1);
+            let row_off = sy * width * 4;
+            for bx in 0..bw {
+                let sx = (bx * 8).min(width - 1);
+                let i = row_off + sx * 4;
+                let lr = s2l[rgba[i] as usize];
+                let lg = s2l[rgba[i + 1] as usize];
+                let lb = s2l[rgba[i + 2] as usize];
+                let yv = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+                let max_c = lr.max(lg).max(lb);
+                let min_c = lr.min(lg).min(lb);
+                let sat = if max_c > 1e-4 { (max_c - min_c) / max_c } else { 1.0 };
+                if yv > 0.20 && yv < 0.88 && sat < 0.34 {
+                    neutral_r += lr as f64;
+                    neutral_g += lg as f64;
+                    neutral_b += lb as f64;
+                    neutral_cnt += 1;
+                }
+            }
+        }
+
+        // Yalnızca belirgin sıcak ampul sarılığı (R > B * 1.15) varsa nazik %22 nötrleme uygula
+        let (wb_r, wb_g, wb_b) = if neutral_cnt > 48 && neutral_r > 1e-3 && neutral_b > 1e-3 {
+            let avg_r = (neutral_r / neutral_cnt as f64) as f32;
+            let avg_g = (neutral_g / neutral_cnt as f64) as f32;
+            let avg_b = (neutral_b / neutral_cnt as f64) as f32;
+            if avg_r > avg_b * 1.15 {
+                let raw_gr = (avg_g / avg_r).clamp(0.86, 1.02);
+                let raw_gb = (avg_g / avg_b).clamp(0.98, 1.24);
+                (
+                    1.0 + (raw_gr - 1.0) * 0.22,
+                    1.0f32,
+                    1.0 + (raw_gb - 1.0) * 0.22,
+                )
+            } else {
+                (1.0, 1.0, 1.0)
+            }
+        } else {
+            (1.0, 1.0, 1.0)
+        };
+
+        // 2. Tek geçişte Doğal AWB + Alın/Yanak Parlama Omuzu + Kızarıklık Dengesi + Y/Cb/Cr hazırlığı
+        let mut y_u8 = vec![0u8; pixels];
+        let mut cb_q = vec![0i8; pixels];
+        let mut cr_q = vec![0i8; pixels];
+
+        rgba.par_chunks_mut(width * 4)
+            .zip(y_u8.par_chunks_mut(width))
+            .zip(cb_q.par_chunks_mut(width))
+            .zip(cr_q.par_chunks_mut(width))
+            .for_each(|(((row, y_row), cb_row), cr_row)| {
+                for x in 0..width {
+                    let mut lr = s2l[row[x * 4] as usize] * wb_r;
+                    let mut lg = s2l[row[x * 4 + 1] as usize] * wb_g;
+                    let mut lb = s2l[row[x * 4 + 2] as usize] * wb_b;
+
+                    let yv = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+
+                    // Alın ve yanak ışık patlamasını yumuşatan C1 parlama omuzu (>0.62 lineer)
+                    let y_out = if yv > 0.62 {
+                        let excess = yv - 0.62;
+                        0.62 + (0.376 * excess) / (0.376 + excess * 0.80)
+                    } else {
+                        yv
+                    };
+                    let sc = if yv > 1e-5 { y_out / yv } else { 1.0 };
+                    lr *= sc;
+                    lg *= sc;
+                    lb *= sc;
+
+                    // Yanak / kulak / alın turuncu-kırmızı doygunluk yığılmasını nazikçe dengele
+                    let rg = lr - lg;
+                    let gb = lg - lb;
+                    if rg > 0.028 && gb > 0.008 && y_out > 0.06 && y_out < 0.80 {
+                        let excess_red = (rg - gb * 1.12).max(0.0);
+                        if excess_red > 0.012 {
+                            let damp = (excess_red * 0.24).min(0.036);
+                            lr = (lr - damp).max(0.0);
+                            lg = (lg + damp * 0.25).min(1.0);
+                        }
+                    }
+
+                    let nr = lin_to_srgb_u8(lr, l2s);
+                    let ng = lin_to_srgb_u8(lg, l2s);
+                    let nb = lin_to_srgb_u8(lb, l2s);
+                    row[x * 4] = nr;
+                    row[x * 4 + 1] = ng;
+                    row[x * 4 + 2] = nb;
+
+                    let rf = nr as f32;
+                    let gf = ng as f32;
+                    let bf = nb as f32;
+                    let yc = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+                    y_row[x] = yc.clamp(0.0, 255.0) as u8;
+                    cb_row[x] = ((bf - yc) * 0.5389).clamp(-127.0, 127.0) as i8;
+                    cr_row[x] = ((rf - yc) * 0.6350).clamp(-127.0, 127.0) as i8;
+                }
+            });
+
+        // 3. Aşırı-Keskinleştirme Halkası (Oversharpen Halo) Bastırma + Gölgeli Cilt Chroma Temizliği:
+        //    - Sakal, kaş ve gözenek dokusunu (|detail| <= 13.5) %100 korur (sıfır plastik!).
+        //    - Yalnızca küçük sensörün sert 1px dijital çınlamalarını (|detail| > 13.5) cilt tonlarında yumuşatır.
+        //    - Gölgedeki (yc < 94) kırmızı/yeşil renk lekelerini 3x3 kenar-korumalı chroma filtresiyle siler.
+        rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, row)| {
+            if y < 1 || y >= height - 1 {
+                return;
+            }
+            let r_prev = (y - 1) * width;
+            let r_curr = y * width;
+            let r_next = (y + 1) * width;
+
+            for x in 1..(width - 1) {
+                let yc = y_u8[r_curr + x] as f32;
+                let cb_c = cb_q[r_curr + x] as f32;
+                let cr_c = cr_q[r_curr + x] as f32;
+
+                // Ten bölgesi yumuşak olasılığı (YCbCr)
+                let d_cb = (cb_c - (-14.0)) / 19.0;
+                let d_cr = (cr_c - 22.0) / 21.0;
+                let skin_w = fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.75).clamp(0.0, 1.0);
+
+                let avg4 = 0.25
+                    * (y_u8[r_prev + x] as f32
+                        + y_u8[r_next + x] as f32
+                        + y_u8[r_curr + x - 1] as f32
+                        + y_u8[r_curr + x + 1] as f32);
+                let detail = yc - avg4;
+                let abs_d = detail.abs();
+
+                // Sadece cilt bölgesindeki aşırı keskin 1px dijital halkaları (>13.5) nazikçe yumuşat;
+                // gerçek gözenek ve tüy dokusunu (2..13) HİÇ bulandırma!
+                let out_y = if skin_w > 0.35 && abs_d > 13.5 {
+                    let excess = abs_d - 13.5;
+                    let tame = (excess * 0.36 * skin_w).min(12.0);
+                    (yc - detail.signum() * tame).clamp(0.0, 255.0)
+                } else {
+                    yc
+                };
+
+                // Gölgeli yanak/boyun ve arka planda (yc < 94) kenar-korumalı 3x3 chroma leke temizliği
+                if yc < 94.0 {
+                    let shadow_blend = ((94.0 - yc) / 74.0).clamp(0.0, 1.0) * 0.82;
+                    let mut wsum = 1.0f32;
+                    let mut acc_cb = cb_c;
+                    let mut acc_cr = cr_c;
+                    for (oy, ox) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                        let ni = ((y as isize + oy) as usize) * width + ((x as isize + ox) as usize);
+                        let dy = (y_u8[ni] as f32 - yc) * 0.11;
+                        let w = fast_exp_neg(dy * dy);
+                        acc_cb += cb_q[ni] as f32 * w;
+                        acc_cr += cr_q[ni] as f32 * w;
+                        wsum += w;
+                    }
+                    let ccb = cb_c * (1.0 - shadow_blend) + (acc_cb / wsum) * shadow_blend;
+                    let ccr = cr_c * (1.0 - shadow_blend) + (acc_cr / wsum) * shadow_blend;
+
+                    let fr = (out_y + 1.5748 * ccr).clamp(0.0, 255.0) as u8;
+                    let fb = (out_y + 1.8556 * ccb).clamp(0.0, 255.0) as u8;
+                    let fg = ((out_y - 0.2126 * fr as f32 - 0.0722 * fb as f32) / 0.7152).clamp(0.0, 255.0) as u8;
+                    row[x * 4] = fr;
+                    row[x * 4 + 1] = fg;
+                    row[x * 4 + 2] = fb;
+                } else if (out_y - yc).abs() > 0.2 {
+                    let dy = out_y - yc;
+                    row[x * 4] = (row[x * 4] as f32 + dy).clamp(0.0, 255.0) as u8;
+                    row[x * 4 + 1] = (row[x * 4 + 1] as f32 + dy).clamp(0.0, 255.0) as u8;
+                    row[x * 4 + 2] = (row[x * 4 + 2] as f32 + dy).clamp(0.0, 255.0) as u8;
+                }
+            }
+        });
+    });
+
+    true
+}
+
