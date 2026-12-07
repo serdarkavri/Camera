@@ -20,8 +20,29 @@ object M3eSettingsSheet {
     fun show(
         activity: Activity,
         settings: CameraSettingsStore,
-        onSettingsChanged: (requiresRebind: Boolean) -> Unit
+        onSettingsChanged: (requiresRebind: Boolean) -> Unit,
+        onResetAll: (() -> Unit)? = null
     ) {
+        fun confirmAndReset(parentDialog: Dialog) {
+            android.app.AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Varsayılana Sıfırla")
+                .setMessage("Tüm kamera ayarları, odak/EV ve mod tercihleri fabrika varsayılanına döndürülsün mü?")
+                .setNegativeButton("İptal", null)
+                .setPositiveButton("Sıfırla") { _, _ ->
+                    settings.resetToDefaults()
+                    if (RustComputationalBridge.isNativeReady) {
+                        RustComputationalBridge.setPerformanceProfile(settings.perfProfile)
+                    }
+                    if (onResetAll != null) {
+                        onResetAll()
+                    } else {
+                        onSettingsChanged(true)
+                    }
+                    Toast.makeText(activity, "Tüm kamera ayarları varsayılana sıfırlandı.", Toast.LENGTH_SHORT).show()
+                    parentDialog.dismiss()
+                }
+                .show()
+        }
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.apply {
@@ -72,6 +93,23 @@ object M3eSettingsSheet {
             setTextColor(M3eTheme.RAW_ACCENT)
         })
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val headerResetBtn = TextView(activity).apply {
+            text = "Sıfırla"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(M3eTheme.VIDEO_RED)
+            gravity = Gravity.CENTER
+            background = M3eTheme.roundedRect(activity, Color.parseColor("#24FF453A"), 16, Color.parseColor("#55FF453A"), 1)
+            setPadding(M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 6), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 6))
+            setOnClickListener { confirmAndReset(dialog) }
+        }
+        headerRow.addView(
+            headerResetBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = M3eTheme.dp(activity, 8)
+            }
+        )
 
         val closeBtn = TextView(activity).apply {
             text = "Kapat"
@@ -439,15 +477,7 @@ object M3eSettingsSheet {
             gravity = Gravity.CENTER
             background = M3eTheme.roundedRect(activity, Color.parseColor("#22FF453A"), 14, Color.parseColor("#44FF453A"), 1)
             setPadding(0, M3eTheme.dp(activity, 11), 0, M3eTheme.dp(activity, 11))
-            setOnClickListener {
-                settings.resetToDefaults()
-                if (RustComputationalBridge.isNativeReady) {
-                    RustComputationalBridge.setPerformanceProfile(settings.perfProfile)
-                }
-                onSettingsChanged(true)
-                Toast.makeText(activity, "Tüm kamera ayarları sıfırlandı.", Toast.LENGTH_SHORT).show()
-                dialog.dismiss()
-            }
+            setOnClickListener { confirmAndReset(dialog) }
         }
         content.addView(
             resetBtn,

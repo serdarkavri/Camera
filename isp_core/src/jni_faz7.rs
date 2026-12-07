@@ -1,5 +1,7 @@
 use crate::pipeline::analyzer::{analyze_rgba_preview, analyze_yuv_preview};
 use crate::pipeline::night::NightSession;
+use crate::pipeline::raw_hdr_merge::RawHdrSession;
+use crate::pipeline::super_res::SuperResSession;
 use crate::pipeline::perf::set_performance_profile;
 use crate::pipeline::portrait::{
     apply_edge_aware_portrait_bokeh, enhance_dynamic_range_pro, enhance_pro_clarity_in_place,
@@ -391,5 +393,170 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_an
         grid_w.max(4) as usize,
         grid_h.max(4) as usize,
     )
+}
+
+// ==================== FAZ 11: GOOGLE HDR+ BAYER RAW u16 MERGE ====================
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawHdrCreateSession(
+    _env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+) -> jlong {
+    if width < 32 || height < 32 {
+        return 0;
+    }
+    let session = Box::new(RawHdrSession::new(width as usize, height as usize));
+    Box::into_raw(session) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawHdrAddFrame(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    raw_u16_le_buf: JByteBuffer,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let ptr = match env.get_direct_buffer_address(&raw_u16_le_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&raw_u16_le_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let session = unsafe { &mut *(handle as *mut RawHdrSession) };
+    let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
+    if session.add_raw_u16_le_frame(slice) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawHdrMergeAndFree(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    out_raw_u16_le_buf: JByteBuffer,
+    noise_threshold: jfloat,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let session = unsafe { Box::from_raw(handle as *mut RawHdrSession) };
+    let ptr = match env.get_direct_buffer_address(&out_raw_u16_le_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&out_raw_u16_le_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    if session.merge_to_u16_le(out_slice, noise_threshold) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawHdrAbortSession(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe {
+            let _ = Box::from_raw(handle as *mut RawHdrSession);
+        }
+    }
+}
+
+// ==================== FAZ 11: MULTI-FRAME SUPER-RESOLUTION (50MP MFSR) ====================
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_superResCreateSession(
+    _env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+) -> jlong {
+    if width < 32 || height < 32 {
+        return 0;
+    }
+    let session = Box::new(SuperResSession::new(width as usize, height as usize));
+    Box::into_raw(session) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_superResAddFrame(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    rgba_buf: JByteBuffer,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let ptr = match env.get_direct_buffer_address(&rgba_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&rgba_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let session = unsafe { &mut *(handle as *mut SuperResSession) };
+    let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
+    if session.add_rgba_frame(slice) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_superResFinalize2xAndFree(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    out_rgba_2x_buf: JByteBuffer,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let session = unsafe { Box::from_raw(handle as *mut SuperResSession) };
+    let ptr = match env.get_direct_buffer_address(&out_rgba_2x_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&out_rgba_2x_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    if session.finalize_2x_to_rgba(out_slice) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_superResAbortSession(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe {
+            let _ = Box::from_raw(handle as *mut SuperResSession);
+        }
+    }
 }
 

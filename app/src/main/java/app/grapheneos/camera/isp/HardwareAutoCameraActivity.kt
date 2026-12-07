@@ -93,7 +93,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz10"
+        private const val TAG = "M3eHardwareFaz11"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -197,6 +197,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     private val physicalBackLensIds = mutableMapOf<Float, String>()
     private var boundPhysicalCameraId: String? = null
+    private var native50MpSpec: HighResCamera2Capture.HighResSpec? = null
+    private var native200MpSpec: HighResCamera2Capture.HighResSpec? = null
 
     private var isVideoMode: Boolean = false
     private var photoSubMode: PhotoSubMode = PhotoSubMode.PHOTO
@@ -540,18 +542,39 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     private fun openProSettingsSheet() {
         performHaptic(settingsGearBtn, strong = false)
-        M3eSettingsSheet.show(this, settings) { requiresRebind ->
-            loadFromSettingsStore()
-            M3eTheme.enableHighRefreshRate(this, settings.highRefresh120Hz)
-            viewfinderOverlay.applySettings(settings)
-            updateHorizonSensorState()
-            if (requiresRebind) {
+        M3eSettingsSheet.show(
+            activity = this,
+            settings = settings,
+            onSettingsChanged = { requiresRebind ->
+                loadFromSettingsStore()
+                M3eTheme.enableHighRefreshRate(this, settings.highRefresh120Hz)
+                viewfinderOverlay.applySettings(settings)
+                updateHorizonSensorState()
+                if (requiresRebind) {
+                    bindCurrentMode()
+                } else {
+                    syncHardwareCapabilities()
+                    refreshVisualState()
+                }
+            },
+            onResetAll = {
+                loadFromSettingsStore()
+                isVideoMode = false
+                photoSubMode = PhotoSubMode.PHOTO
+                resolutionTier = ResolutionTier.MP_12
+                selectedZoom = 1.0f
+                selectedFps = 30
+                use4kVideo = true
+                boundPhysicalCameraId = null
+                userManuallyAdjustedEv = false
+                hasUserTapFocus = false
+                isProDrawerOpen = false
+                M3eTheme.enableHighRefreshRate(this, settings.highRefresh120Hz)
+                viewfinderOverlay.applySettings(settings)
+                updateHorizonSensorState()
                 bindCurrentMode()
-            } else {
-                syncHardwareCapabilities()
-                refreshVisualState()
             }
-        }
+        )
     }
 
     private fun updateMotionSensorState() {
@@ -755,6 +778,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         } catch (e: Exception) {
             Log.w(TAG, "Fiziksel lens taramasi atlandi", e)
         }
+        native50MpSpec = HighResCamera2Capture.findNativeHighResSpec(this, 50_000_000L, 40_000_000L)
+        native200MpSpec = HighResCamera2Capture.findNativeHighResSpec(this, 200_000_000L, 150_000_000L)
     }
 
     private fun initCameraStack() {
@@ -1299,8 +1324,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • 3-Kare Dinamik Aralık"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
             selectedZoom >= 1.8f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} ProVisual"
-            resolutionTier == ResolutionTier.MP_50 && settings.rust50MpNaturalEnabled -> "50MP • Rust Doğal Doku"
-            else -> if (settings.proClarityEnabled && resolutionTier == ResolutionTier.MP_12) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • ${resolutionTier.label} ProVisual"
+            resolutionTier == ResolutionTier.MP_200 -> if (native200MpSpec != null) "200MP • Sensör Ultra-HD" else "200MP→48MP • Rust MFSR"
+            resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
+            else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual"
         }
         statusText.text = engineTag
     }
@@ -1607,13 +1633,30 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         if (isCapturingPhoto) return
         val cap = imageCapture ?: return
 
-        // 2x / 3x / 5x Telefoto artık 2-akışlı Samsung ProVisual HAL tam donanım MFNR + OIS ile
-        // tek atışta (titreme olmadan) çekilir; Pro-Clarity açıksa sıfır-bulanıklık gölge chroma
-        // temizliği ve 3D mikro-kontrast uygulanır!
+        // 50MP / 200MP Yüksek Çözünürlük Yönlendirmesi:
+        // 1) Arka kamera 1x'te donanım MAXIMUM_RESOLUTION (50MP veya 200MP) açıksa doğrudan Camera2 sensör çekimi!
+        // 2) Samsung HAL 3. parti pakete 50MP/200MP akışını kilitlediyse Rust 4-Kare Alt-Piksel MFSR (8000x6000 = 48MP)!
+        if (lensFacing == CameraSelector.LENS_FACING_BACK &&
+            (resolutionTier == ResolutionTier.MP_50 || resolutionTier == ResolutionTier.MP_200)
+        ) {
+            val targetSpec = if (resolutionTier == ResolutionTier.MP_200) {
+                native200MpSpec ?: native50MpSpec
+            } else {
+                native50MpSpec
+            }
+            if (targetSpec != null && selectedZoom in 0.9f..1.5f) {
+                captureNativeHighResViaCamera2(targetSpec)
+            } else if (RustComputationalBridge.isNativeReady) {
+                captureRustSuperRes48Mp()
+            } else {
+                captureDirectHardwarePhoto()
+            }
+            return
+        }
 
         val runProClarity12Mp = (resolutionTier == ResolutionTier.MP_12 && settings.proClarityEnabled)
         val runRustCustomDr = (resolutionTier == ResolutionTier.MP_12 && !runProClarity12Mp && settings.dynamicRangeProfile != RustComputationalBridge.DR_NATURAL)
-        val runRustNatural50Mp = (resolutionTier == ResolutionTier.MP_50 && settings.rust50MpNaturalEnabled)
+        val runRustNatural50Mp = false
 
         if ((runProClarity12Mp || runRustCustomDr || runRustNatural50Mp) && RustComputationalBridge.isNativeReady) {
             isCapturingPhoto = true
@@ -1694,6 +1737,164 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
 
         captureDirectHardwarePhoto()
+    }
+
+    /**
+     * Gerçek Donanım 50MP / 200MP Çekimi (Camera2 SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION):
+     * CameraX geçici serbest bırakılır, S25 Ultra sensöründen doğrudan tam çözünürlüklü JPEG
+     * alınır, isteğe bağlı 50MP Rust Doğal Doku uygulanır ve CameraX anında geri bağlanır.
+     */
+    private fun captureNativeHighResViaCamera2(spec: HighResCamera2Capture.HighResSpec) {
+        if (isCapturingPhoto) return
+        isCapturingPhoto = true
+        val mpLabel = "${spec.megapixels.roundToInt()}MP"
+        shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+        shutterRing.startProcessingSpin()
+        statusText.text = "$mpLabel Sensör Çekiliyor..."
+
+        val rot = rotationController.currentSurfaceRotation
+        val q = max(settings.jpegQuality, 96)
+        // Camera2 maksimum çözünürlük oturumu için CameraX'i geçici serbest bırak
+        cameraProvider?.unbindAll()
+
+        processingExecutor.execute {
+            val res = HighResCamera2Capture.captureSingleJpegBlocking(this, spec, rot, q)
+            res.onSuccess { jpegBytes ->
+                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                saveJpegBytesToGallery(jpegBytes, "S25U_${mpLabel}_SENSOR_$ts.jpg", "$mpLabel Sensör")
+            }.onFailure { err ->
+                Log.e(TAG, "Native HighRes çekim hatası", err)
+                runOnUiThread {
+                    isCapturingPhoto = false
+                    shutterRing.stopAndHide()
+                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    statusText.text = "$mpLabel HAL kilitli • MFSR deneyin"
+                    Toast.makeText(
+                        this@HardwareAutoCameraActivity,
+                        "Donanım $mpLabel kısıtlı (${err.message}); Rust MFSR kullanılacak.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    if (resolutionTier == ResolutionTier.MP_200) native200MpSpec = null
+                    if (resolutionTier == ResolutionTier.MP_50) native50MpSpec = null
+                }
+            }
+            runOnUiThread { bindCurrentMode() }
+        }
+    }
+
+    /**
+     * 4-Kare Alt-Piksel Süper Çözünürlük (Rust MFSR: 4× 12MP -> Gerçek 48MP / 8000×6000):
+     * Samsung HAL 3. parti paketlerde 50MP/200MP akışını gizlediğinde dahi 4 ardışık 12MP kareden
+     * el titremesi paralaksıyla gerçek alt-piksel detayları birleştirip 48MP fotoğraf üretir!
+     */
+    private fun captureRustSuperRes48Mp() {
+        if (isCapturingPhoto) return
+        val cap = imageCapture ?: return
+        isCapturingPhoto = true
+        shutterOuter.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90L).start()
+        shutterRing.startCaptureProgress()
+
+        val totalFrames = 4
+        val capturedCount = AtomicInteger(0)
+        var srHandle = 0L
+        var baseW = 0
+        var baseH = 0
+        var inBuf: ByteBuffer? = null
+
+        fun abortSr(msg: String) {
+            processingExecutor.execute {
+                if (srHandle != 0L) {
+                    RustComputationalBridge.superResAbortSession(srHandle)
+                    srHandle = 0L
+                }
+            }
+            runOnUiThread {
+                isCapturingPhoto = false
+                shutterRing.stopAndHide()
+                shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                statusText.text = msg
+            }
+        }
+
+        fun fireNextSrFrame() {
+            cap.takePicture(
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        val done = capturedCount.incrementAndGet()
+                        shutterRing.updateCaptureProgress(done.toFloat() / totalFrames.toFloat())
+                        statusText.text = "48MP MFSR • Kare $done/$totalFrames"
+
+                        val bmp = decodeOrientedBitmap(image)
+                        processingExecutor.execute {
+                            try {
+                                if (srHandle == 0L) {
+                                    baseW = bmp.width
+                                    baseH = bmp.height
+                                    srHandle = RustComputationalBridge.superResCreateSession(baseW, baseH)
+                                    inBuf = ByteBuffer.allocateDirect(baseW * baseH * 4)
+                                }
+
+                                val working = if (bmp.width == baseW && bmp.height == baseH) {
+                                    bmp
+                                } else {
+                                    Bitmap.createScaledBitmap(bmp, baseW, baseH, true)
+                                }
+
+                                val buf = inBuf!!
+                                buf.rewind()
+                                working.copyPixelsToBuffer(buf)
+                                buf.rewind()
+                                if (working != bmp) working.recycle()
+                                bmp.recycle()
+
+                                RustComputationalBridge.superResAddFrame(srHandle, buf)
+
+                                if (done >= totalFrames) {
+                                    runOnUiThread {
+                                        shutterRing.startProcessingSpin()
+                                        statusText.text = "Rust 48MP MFSR İşleniyor..."
+                                    }
+                                    val outW = baseW * 2
+                                    val outH = baseH * 2
+                                    val out2xBuf = ByteBuffer.allocateDirect(outW * outH * 4)
+                                    val ok = RustComputationalBridge.superResFinalize2xAndFree(srHandle, out2xBuf)
+                                    srHandle = 0L
+                                    if (ok) {
+                                        out2xBuf.rewind()
+                                        val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                        outBmp.copyPixelsFromBuffer(out2xBuf)
+                                        val baos = ByteArrayOutputStream()
+                                        outBmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 96), baos)
+                                        outBmp.recycle()
+                                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                        val label = if (resolutionTier == ResolutionTier.MP_200) "48MP MFSR (HAL 200MP Kilitli)" else "48MP Rust MFSR"
+                                        saveJpegBytesToGallery(baos.toByteArray(), "S25U_48MP_MFSR_$ts.jpg", label)
+                                    } else {
+                                        abortSr("MFSR işleme hatası")
+                                    }
+                                }
+                            } catch (t: Throwable) {
+                                bmp.recycle()
+                                Log.e(TAG, "Rust MFSR hatası", t)
+                                abortSr("MFSR bellek/işleme hatası")
+                            }
+                        }
+
+                        if (done < totalFrames) {
+                            fireNextSrFrame()
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        abortSr("MFSR çekimi kesildi")
+                    }
+                }
+            )
+        }
+
+        statusText.text = "48MP MFSR • Sabit Tutun (0/$totalFrames)"
+        fireNextSrFrame()
     }
 
     private fun captureRustMultiFrameFusion(

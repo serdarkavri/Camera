@@ -113,4 +113,16 @@ object RustComputationalBridge {
         gridW: Int,
         gridH: Int
     ): Long
+
+    // Google HDR+ 16-bit Bayer RAW Multi-Frame Tile Alignment & Robust Merging
+    external fun rawHdrCreateSession(width: Int, height: Int): Long
+    external fun rawHdrAddFrame(handle: Long, rawU16LeBuffer: ByteBuffer): Boolean
+    external fun rawHdrMergeAndFree(handle: Long, outRawU16LeBuffer: ByteBuffer, noiseThreshold: Float): Boolean
+    external fun rawHdrAbortSession(handle: Long)
+
+    // 4-Frame Sub-Pixel Super-Resolution (12MP -> 48MP/50MP)
+    external fun superResCreateSession(width: Int, height: Int): Long
+    external fun superResAddFrame(handle: Long, rgbaBuffer: ByteBuffer): Boolean
+    external fun superResFinalize2xAndFree(handle: Long, outRgba2xBuffer: ByteBuffer): Boolean
+    external fun superResAbortSession(handle: Long)
 }

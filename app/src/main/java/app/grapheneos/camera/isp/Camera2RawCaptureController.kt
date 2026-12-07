@@ -354,6 +354,44 @@ class Camera2RawCaptureController(
     private fun averageRawPlanes(planes: List<ByteArray>): ByteArray {
         if (planes.size == 1) return planes[0]
         val base = planes[0]
+        val totalPixels = base.size / 2
+
+        // 4:3 sensör geometrisini tam bölenle tespit et (12MP / 50MP / 200MP u16 Bayer uyumlu)
+        val estH = kotlin.math.sqrt(totalPixels.toDouble() * 3.0 / 4.0).toInt()
+        val estW = if (estH > 0) totalPixels / estH else 0
+        val exactGrid = (estW >= 32 && estH >= 32 && estW * estH == totalPixels && (estW and 1) == 0 && (estH and 1) == 0)
+
+        if (exactGrid && RustComputationalBridge.isNativeReady) {
+            var handle = 0L
+            try {
+                handle = RustComputationalBridge.rawHdrCreateSession(estW, estH)
+                if (handle != 0L) {
+                    val directBuf = java.nio.ByteBuffer.allocateDirect(base.size)
+                    for (p in planes) {
+                        if (p.size != base.size) continue
+                        directBuf.rewind()
+                        directBuf.put(p)
+                        directBuf.rewind()
+                        RustComputationalBridge.rawHdrAddFrame(handle, directBuf)
+                    }
+                    directBuf.rewind()
+                    val ok = RustComputationalBridge.rawHdrMergeAndFree(handle, directBuf, 42.0f)
+                    handle = 0L
+                    if (ok) {
+                        val merged = ByteArray(base.size)
+                        directBuf.rewind()
+                        directBuf.get(merged)
+                        return merged
+                    }
+                }
+            } catch (_: Throwable) {
+                if (handle != 0L) {
+                    RustComputationalBridge.rawHdrAbortSession(handle)
+                }
+            }
+        }
+
+        // Güvenli yedek: piksel düzeyinde deghosting ortalaması
         val out = ByteArray(base.size)
         var i = 0
         while (i + 1 < base.size) {

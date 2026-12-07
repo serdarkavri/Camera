@@ -1,3 +1,5 @@
+pub mod raw_hdr_merge;
+pub mod super_res;
 pub mod analyzer;
 pub mod perf;
 pub mod night;
