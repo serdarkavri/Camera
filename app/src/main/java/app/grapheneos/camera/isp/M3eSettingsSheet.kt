@@ -317,6 +317,12 @@ object M3eSettingsSheet {
         ) { settings.samsungExtensionsEnabled = it }
 
         addToggleRow(
+            title = "Pro Mikro-Detay & Gerçek Cilt Tonu (Rust)",
+            subtitle = "Sakal, göz, saç ve kumaş detaylarını bozmadan güçlendirir; sütlü pusu ve turuncu cilt kaymasını siler",
+            initial = settings.trueDetailSkinEngine
+        ) { settings.trueDetailSkinEngine = it }
+
+        addToggleRow(
             title = "6–8 Kare Sıkıştırmasız YUV Burst MFNR (Ön + Arka)",
             subtitle = "Loş/ters ışık ve Gece'de 250ms'de 6–8 ham YUV karesini birleştirip sıfır detay kaybıyla greni siler",
             initial = settings.trueYuvBurstMfnr
@@ -432,8 +438,8 @@ object M3eSettingsSheet {
         ) { settings.autoLowLightProtection = it }
 
         addSegmentRow(
-            title = "Selfie Illumination (4500K)",
-            subtitle = "Gece ön kamera çekiminde yüzü doğal stüdyo ekran ışığıyla aydınlatır",
+            title = "Selfie Işığı (5600K Lens-Kalkanlı)",
+            subtitle = "Kamera deliği çevresini siyah kalkanla koruyarak lens pusunu keser; Oto yalnız gerçek karanlıkta açılır",
             options = listOf("Oto", "Açık", "Kapalı"),
             initialIdx = settings.selfieIllumMode
         ) { settings.selfieIllumMode = it }

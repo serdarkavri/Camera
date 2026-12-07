@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz25"
+        private const val TAG = "M3eHardwareFaz26"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -259,6 +259,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     private var isLowLightScene: Boolean = false
 
     @Volatile
+    private var isVeryDarkForSelfieLight: Boolean = false
+
+    @Volatile
     private var isHighFlareScene: Boolean = false
 
     @Volatile
@@ -356,10 +359,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         liveSceneLuma = liveSceneLuma * 0.65f + avg * 0.35f
         liveBrightSpikeRatio = liveBrightSpikeRatio * 0.65f + spikeRatio * 0.35f
-        // İç mekan loş oda (ör. siyah kazak + loş oda yüzü) ve ters ışık (mavi kapı / tavan ampulü) hassas tespiti
-        val lowNow = liveSceneLuma < 92f
+        // FAZ 26: Siyah mont/kazak giyildiğinde gündüz/normal odada yanlışlıkla Selfie Işığı ve
+        // Burst açılmaması için eşikler gerçek ortam ışığına kalibre edildi!
+        val lowNow = liveSceneLuma < 68f
+        val veryDarkNow = liveSceneLuma < 36f
         val flareNow = lowNow && liveBrightSpikeRatio > 0.008f
-        val backlitNow = liveBrightSpikeRatio > 0.014f && liveSceneLuma < 158f
+        val backlitNow = liveBrightSpikeRatio > 0.020f && liveSceneLuma < 142f
+        isVeryDarkForSelfieLight = veryDarkNow
 
         if (proToolsOn) {
             liveHistBuf.rewind()
@@ -674,8 +680,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             stabilityPill.visibility = View.VISIBLE
             stabilityDot.background = M3eTheme.circle(this, M3eTheme.RAW_ACCENT)
             stabilityText.text = when {
-                lensFacing == CameraSelector.LENS_FACING_FRONT && selfieIllumMode != SelfieIllumMode.OFF ->
-                    "Düşük Işık • Selfie Işığı Hazır"
+                lensFacing == CameraSelector.LENS_FACING_FRONT && shouldUseSelfieIllumination() ->
+                    "Karanlık • Kalkanlı Selfie Işığı Hazır"
                 highFlare && settings.antiFlareEnabled -> "Düşük Işık • Anti-Flare & NR Aktif"
                 else -> if (settings.trueYuvBurstMfnr) "Loş Işık • 6-Kare YUV MFNR Hazır" else "Düşük Işık • Gürültü Koruması Aktif"
             }
@@ -1577,7 +1583,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.AUTO -> "Ön • ProVisual AUTO + Wavelet"
             lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.HDR -> "Ön • ProVisual HDR + Wavelet"
             lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.NIGHT -> "Ön • ProVisual NIGHT"
-            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.trueYuvBurstMfnr -> "Ön • 12MP Vizör 3DNR+"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.trueDetailSkinEngine -> "Ön • 12MP Pro Detay + Doğal Ton"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.trueYuvBurstMfnr -> "Ön • 12MP Still-MFNR"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.adaptiveWaveletDenoise -> "Ön • 12MP + Wavelet Temiz"
             lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön Kamera • 12MP ProVisual"
             activeExtensionMode == ExtensionMode.NIGHT -> "Gece • ProVisual Nightography"
@@ -1734,7 +1741,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         return when (selfieIllumMode) {
             SelfieIllumMode.ON -> true
             SelfieIllumMode.OFF -> false
-            SelfieIllumMode.AUTO -> (photoSubMode == PhotoSubMode.NIGHT || (settings.autoLowLightProtection && isLowLightScene))
+            SelfieIllumMode.AUTO -> (photoSubMode == PhotoSubMode.NIGHT || (settings.autoLowLightProtection && isVeryDarkForSelfieLight))
         }
     }
 
@@ -1824,14 +1831,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             )
             PhotoSubMode.PORTRAIT -> captureRustPortraitPhoto(useSelfieLight = useIllum)
             PhotoSubMode.PHOTO -> {
-                // Ön ve arka standart Fotoğraf modunda gizli çoklu-kare atlama YOK -> daima anında,
-                // hayaletsiz ve uzaktan çekimde dahi cilt/sakal dokusunu %100 koruyan ProVisual HAL çekimi!
-                if (isFront && useIllum) {
-                    activateSelfieIllumination()
-                    mainHandler.postDelayed({ capturePhotoWithDynamicRangeAndTelephoto() }, 240L)
-                } else {
-                    capturePhotoWithDynamicRangeAndTelephoto()
-                }
+                capturePhotoWithDynamicRangeAndTelephoto(useSelfieLight = (isFront && useIllum))
             }
         }
     }
@@ -1938,7 +1938,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         )
     }
 
-    private fun capturePhotoWithDynamicRangeAndTelephoto() {
+    private fun capturePhotoWithDynamicRangeAndTelephoto(useSelfieLight: Boolean = false) {
         if (isCapturingPhoto) return
         val cap = imageCapture ?: return
 
@@ -1997,21 +1997,22 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         // Arka büyük 1/1.3" sensör normal iç mekanda zaten keskindir -> yalnız gerçek karanlıkta (<58) YUV Burst aç;
         // Ön küçük sensörde loş oda (<92) veya ters ışıkta (mavi kapı/ampul) AF-Kilitli 6-Kare YUV Burst aç!
         val shouldRunBurst = if (isFrontLens) {
-            (isLowLightScene || isBacklitHdrScene)
+            (isLowLightScene || isBacklitHdrScene || useSelfieLight)
         } else {
-            (liveSceneLuma < 58f)
+            (liveSceneLuma < 54f)
         }
         if (resolutionTier == ResolutionTier.MP_12 &&
             settings.trueYuvBurstMfnr &&
             RustComputationalBridge.isNativeReady &&
             shouldRunBurst
         ) {
+            val frames = if (isLowLightScene || useSelfieLight) 6 else 4
             captureTrueYuvBurstMfnr(
-                frameCount = 6,
+                frameCount = frames,
                 rustMode = if (isFrontLens) RustComputationalBridge.MODE_FRONT_DAY_MFNR else RustComputationalBridge.MODE_NIGHT_HDR,
-                prefix = if (isFrontLens) "S25U_FRONT_3DNR6" else "S25U_3DNR6",
-                uiTitle = if (isFrontLens) "Ön 6-Kare Vizör 3DNR" else "6-Kare Vizör 3DNR",
-                useSelfieLight = false
+                prefix = if (isFrontLens) "S25U_FRONT_PRO" else "S25U_PRO",
+                uiTitle = if (isFrontLens) "Ön ${frames}-Kare Pro Detay" else "${frames}-Kare Pro Detay",
+                useSelfieLight = useSelfieLight
             )
             return
         }
@@ -2242,10 +2243,15 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         // - Loş/ters ışık kaba yüksek-ISO kumlanması varsa: 2-ölçek Chroma + 3-geçişli À-Trous Luma ile
         //   renk ve cilt tonunu %0 bozmadan temizleyip %98 kalitede kaydeder!
         if (resolutionTier == ResolutionTier.MP_12 &&
-            settings.adaptiveWaveletDenoise &&
+            (settings.adaptiveWaveletDenoise || settings.trueDetailSkinEngine) &&
             RustComputationalBridge.isNativeReady
         ) {
-            captureAdaptiveWaveletPhoto()
+            if (useSelfieLight && lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                activateSelfieIllumination()
+                mainHandler.postDelayed({ captureAdaptiveWaveletPhoto() }, 420L)
+            } else {
+                captureAdaptiveWaveletPhoto()
+            }
             return
         }
 
@@ -2300,16 +2306,31 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                             bmp.copyPixelsToBuffer(directBuf)
                             directBuf.rewind()
 
-                            val wasDenoised = RustComputationalBridge.adaptiveMultiscaleDenoiseInPlace(
-                                directBuf,
-                                w,
-                                h,
-                                isFront
-                            )
+                            val wasDenoised = if (settings.adaptiveWaveletDenoise) {
+                                RustComputationalBridge.adaptiveMultiscaleDenoiseInPlace(
+                                    directBuf,
+                                    w,
+                                    h,
+                                    isFront
+                                )
+                            } else {
+                                false
+                            }
+
+                            val wasDetailEnhanced = if (settings.trueDetailSkinEngine) {
+                                directBuf.rewind()
+                                RustComputationalBridge.enhanceTrueDetailNaturalSkinInPlace(
+                                    directBuf,
+                                    w,
+                                    h,
+                                    isFront
+                                )
+                            } else {
+                                false
+                            }
 
                             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                            if (!wasDenoised) {
-                                // TEMİZ KARE! Orijinal HAL JPEG baytlarını sıfır yeniden sıkıştırma ile kaydet
+                            if (!wasDenoised && !wasDetailEnhanced) {
                                 if (!needFlip) {
                                     bmp.recycle()
                                     bmp = null
@@ -2322,15 +2343,15 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                     saveJpegBytesToGallery(baos.toByteArray(), "S25U_HAL_12MP_$ts.jpg", "12MP Saf HAL")
                                 }
                             } else {
-                                // GÜRÜLTÜLÜ LOŞ KARE! Multi-scale Wavelet ile temizlenmiş kareyi %98 kalitede kaydet
                                 directBuf.rewind()
                                 bmp.copyPixelsFromBuffer(directBuf)
                                 val baos = ByteArrayOutputStream()
                                 bmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 98), baos)
                                 bmp.recycle()
                                 bmp = null
-                                val prefix = if (isFront) "S25U_FRONT_CLEAN" else "S25U_CLEAN"
-                                saveJpegBytesToGallery(baos.toByteArray(), "${prefix}_$ts.jpg", "12MP Wavelet Temiz")
+                                val prefix = if (isFront) "S25U_FRONT_PRO" else "S25U_PRO"
+                                val label = if (wasDenoised) "12MP Pro Detay + Temiz" else "12MP Pro Detay"
+                                saveJpegBytesToGallery(baos.toByteArray(), "${prefix}_$ts.jpg", label)
                             }
                         } catch (t: Throwable) {
                             try { bmp?.recycle() } catch (_: Exception) {}
@@ -2390,6 +2411,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     displaySurfaceRotation = rot,
                     frontMirror = mirror,
                     jpegQuality = quality,
+                    isSelfieLightActive = (useSelfieLight && isFront),
                     onProgress = { done, total ->
                         runOnUiThread {
                             shutterRing.updateCaptureProgress(done.toFloat() / total.toFloat())
@@ -2424,7 +2446,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         if (useSelfieLight && isFront) {
             activateSelfieIllumination()
-            mainHandler.postDelayed({ startBurstNow() }, 220L)
+            // Ekran ışığı açıldıktan sonra ön sensör AE/AF/AWB'sinin tam oturması için 420ms bekle!
+            mainHandler.postDelayed({ startBurstNow() }, 420L)
         } else {
             startBurstNow()
         }
@@ -3979,10 +4002,44 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         rootFrame.addView(rootLayout)
 
-        selfieIllumOverlay = View(this).apply {
-            setBackgroundColor(Color.parseColor("#FFF4E4"))
+        // FAZ 26: Optik Kalkanlı Sıfır-Puslu 5600K Selfie Işığı:
+        // Üstteki 68dp saf siyah kalkan ön kamera deliğinin çevresini tamamen karartır ->
+        // ekran koruyucu ve camdan lense sızan sütlü parıltı (veiling flare) ve netlik kaybı %100 kesilir!
+        selfieIllumOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
             visibility = View.GONE
             isClickable = false
+
+            // 1) Üst Kamera Deliği Optik Siyah Kalkanı (68dp)
+            addView(
+                View(this@HardwareAutoCameraActivity).apply {
+                    setBackgroundColor(Color.BLACK)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    M3eTheme.dp(this@HardwareAutoCameraActivity, 68)
+                )
+            )
+            // 2) Alt Nötr 5600K Stüdyo Yumuşak Dolgu Işığı (aşırı turuncu #FFF4E4 kaldırıldı!)
+            addView(
+                View(this@HardwareAutoCameraActivity).apply {
+                    background = M3eTheme.roundedRect(
+                        this@HardwareAutoCameraActivity,
+                        Color.parseColor("#FAF9F6"),
+                        28
+                    )
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                ).apply {
+                    marginStart = M3eTheme.dp(this@HardwareAutoCameraActivity, 10)
+                    marginEnd = M3eTheme.dp(this@HardwareAutoCameraActivity, 10)
+                    bottomMargin = M3eTheme.dp(this@HardwareAutoCameraActivity, 24)
+                }
+            )
         }
         rootFrame.addView(
             selfieIllumOverlay,

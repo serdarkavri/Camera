@@ -154,4 +154,12 @@ object RustComputationalBridge {
         gyroStability: Float,
         evOffset: Float
     ): Boolean
+
+    // Faz 26: Pro Micro-Detail, Veiling-Haze Black Depth & True Natural Skin Tone Engine
+    external fun enhanceTrueDetailNaturalSkinInPlace(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        isFront: Boolean
+    ): Boolean
 }

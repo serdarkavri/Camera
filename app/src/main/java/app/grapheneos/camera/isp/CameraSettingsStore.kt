@@ -18,9 +18,9 @@ class CameraSettingsStore(context: Context) {
         if (curVer < 23) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 25)
+                .putInt("settings_schema_version", 26)
                 .apply()
-        } else if (curVer < 25) {
+        } else if (curVer < 26) {
             // Faz 25 yükseltmesi: kişisel tercihleri koruyarak Vizör-3DNR Burst + Wavelet'i aktif et
             prefs.edit()
                 .putBoolean("true_yuv_burst_mfnr", true)
@@ -28,7 +28,7 @@ class CameraSettingsStore(context: Context) {
                 .putBoolean("shadow_denoise_enabled", false)
                 .putBoolean("front_day_mfnr_enabled", false)
                 .putBoolean("pro_clarity", false)
-                .putInt("settings_schema_version", 25)
+                .putInt("settings_schema_version", 26)
                 .apply()
         }
     }
@@ -182,12 +182,18 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("true_yuv_burst_mfnr", true)
         set(v) = prefs.edit().putBoolean("true_yuv_burst_mfnr", v).apply()
 
+
+    // --- 13. Faz 26 Samsung Stok Üstü Gerçek Mikro-Detay & Doğal Ten Motoru ---
+    var trueDetailSkinEngine: Boolean
+        get() = prefs.getBoolean("true_detail_skin_engine", true)
+        set(v) = prefs.edit().putBoolean("true_detail_skin_engine", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 25)
+            .putInt("settings_schema_version", 26)
             .apply()
     }
 }

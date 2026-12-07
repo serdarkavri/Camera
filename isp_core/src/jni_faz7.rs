@@ -7,6 +7,7 @@ use crate::pipeline::portrait::{
     adaptive_multiscale_denoise_in_place, apply_edge_aware_portrait_bokeh,
     denoise_shadows_only_in_place, enhance_dynamic_range_pro, enhance_front_skin_natural_in_place,
     enhance_pro_clarity_in_place, enhance_telephoto_clarity,
+    enhance_true_detail_natural_skin_in_place,
 };
 use jni::objects::{JByteBuffer, JClass};
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -734,6 +735,35 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ni
         gyro_stability,
         ev_offset,
     ) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+// ==================== FAZ 26: TRUE MICRO-DETAIL & NATURAL SKIN ENGINE ====================
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_enhanceTrueDetailNaturalSkinInPlace(
+    env: JNIEnv,
+    _class: JClass,
+    rgba_buf: JByteBuffer,
+    width: jint,
+    height: jint,
+    is_front: jboolean,
+) -> jboolean {
+    if width < 64 || height < 64 {
+        return JNI_FALSE;
+    }
+    let ptr = match env.get_direct_buffer_address(&rgba_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&rgba_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    if enhance_true_detail_natural_skin_in_place(slice, width as usize, height as usize, is_front != 0) {
         JNI_TRUE
     } else {
         JNI_FALSE
