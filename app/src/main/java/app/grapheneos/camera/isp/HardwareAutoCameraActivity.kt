@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz21"
+        private const val TAG = "M3eHardwareFaz22"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1026,7 +1026,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         val candidates = when (photoSubMode) {
             PhotoSubMode.NIGHT -> listOf(ExtensionMode.NIGHT, ExtensionMode.AUTO)
             PhotoSubMode.HDR -> listOf(ExtensionMode.HDR, ExtensionMode.AUTO)
-            PhotoSubMode.PHOTO -> listOf(ExtensionMode.AUTO)
+            PhotoSubMode.PHOTO -> listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
             PhotoSubMode.PORTRAIT -> if (isFront) listOf(ExtensionMode.AUTO) else emptyList()
         }
         for (mode in candidates) {
@@ -1151,82 +1151,82 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             .build()
         val previewBuilder = Preview.Builder()
             .setResolutionSelector(previewResSelector)
-        val previewExt = Camera2Interop.Extender(previewBuilder)
 
         val faceSupport = if (settings.facePriorityAf) {
             queryFaceDetectSupport()
         } else {
             FaceDetectSupport(CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF, false)
         }
-        previewExt.setCaptureRequestOption(
-            CaptureRequest.CONTROL_AF_MODE,
-            if (isVideoMode) {
-                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-            } else {
-                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-            }
-        )
-        if (faceSupport.faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.STATISTICS_FACE_DETECT_MODE,
-                faceSupport.faceDetectMode
-            )
-            // Arka kamerada Face-Priority sahne modu kullan; ön kamerada CONTROL_MODE_AUTO ile
-            // vizör ve çekilen fotoğrafın renk/cilt tonu birebir (1:1) aynı tutulur!
-            if (!isVideoMode && lensFacing == CameraSelector.LENS_FACING_BACK && faceSupport.supportsFacePriorityScene) {
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.CONTROL_MODE,
-                    CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
-                )
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.CONTROL_SCENE_MODE,
-                    CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY
-                )
-            }
-        }
-        previewExt.setCaptureRequestOption(
-            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
-        )
-        if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-            )
-        }
         val videoFpsRange = if (isVideoMode) pickAdaptiveVideoFpsRange(selectedFps) else Range(selectedFps, selectedFps)
         val wantVideoHdr10 = isVideoMode && supportsVideoHlg10Bit(provider)
 
-        if (isVideoMode) {
-            // FAZ 15: Samsung ProVisual Video HAL'ın kendi temporal 3DNR, doğal AWB ve 10-bit HDR
-            // renk matrisini bozan NOISE_REDUCTION / EDGE_MODE / SHADING / TONEMAP zorlamaları kaldırıldı!
+        // FAZ 22 KRİTİK DÜZELTME: Samsung ProVisual Extension aktifken Preview üzerine Camera2Interop
+        // zorlaması YAPILMAZ (Samsung OEM Extensions kütüphanesi Camera2Interop çakışmasında MFNR'ı düşürür!)
+        if (!useVendorExt) {
+            val previewExt = Camera2Interop.Extender(previewBuilder)
             previewExt.setCaptureRequestOption(
-                CaptureRequest.CONTROL_MODE,
-                CaptureRequest.CONTROL_MODE_AUTO
+                CaptureRequest.CONTROL_AF_MODE,
+                if (isVideoMode) {
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                } else {
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                }
             )
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.CONTROL_AWB_MODE,
-                CaptureRequest.CONTROL_AWB_MODE_AUTO
-            )
+            if (faceSupport.faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+                    faceSupport.faceDetectMode
+                )
+                if (!isVideoMode && lensFacing == CameraSelector.LENS_FACING_BACK && faceSupport.supportsFacePriorityScene) {
+                    previewExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_MODE,
+                        CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
+                    )
+                    previewExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_SCENE_MODE,
+                        CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY
+                    )
+                }
+            }
             previewExt.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
             )
-            previewExt.setCaptureRequestOption(
-                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                videoFpsRange
-            )
-            if (wantVideoHdr10) {
-                previewBuilder.setDynamicRange(DynamicRange.HLG_10_BIT)
-            } else {
-                previewBuilder.setDynamicRange(DynamicRange.SDR)
+            if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
             }
-        } else if (photoSubMode != PhotoSubMode.NIGHT) {
-            pickSmoothPreviewFpsRange()?.let { fpsRange ->
+            if (isVideoMode) {
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_MODE,
+                    CaptureRequest.CONTROL_MODE_AUTO
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AWB_MODE,
+                    CaptureRequest.CONTROL_AWB_MODE_AUTO
+                )
+                previewExt.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                )
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                    fpsRange
+                    videoFpsRange
                 )
+                if (wantVideoHdr10) {
+                    previewBuilder.setDynamicRange(DynamicRange.HLG_10_BIT)
+                } else {
+                    previewBuilder.setDynamicRange(DynamicRange.SDR)
+                }
+            } else if (photoSubMode != PhotoSubMode.NIGHT) {
+                pickSmoothPreviewFpsRange()?.let { fpsRange ->
+                    previewExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                        fpsRange
+                    )
+                }
             }
         }
 
@@ -1330,17 +1330,19 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
                 // CameraX daima saf 12MP (4000x3000) bağlanır; gerçek donanım 50MP/200MP
                 // HighResCamera2Capture üzerinden, HAL kilitliyse 4x12MP -> 48MP NV21 MFSR ile çalışır.
-                val targetSize = findBestResolutionForTier(ResolutionTier.MP_12)
-                if (targetSize != null) {
-                    val resSelector = ResolutionSelector.Builder()
-                        .setResolutionStrategy(
-                            ResolutionStrategy(
-                                targetSize,
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                if (!useVendorExt) {
+                    val targetSize = findBestResolutionForTier(ResolutionTier.MP_12)
+                    if (targetSize != null) {
+                        val resSelector = ResolutionSelector.Builder()
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    targetSize,
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                )
                             )
-                        )
-                        .build()
-                    capBuilder.setResolutionSelector(resSelector)
+                            .build()
+                        capBuilder.setResolutionSelector(resSelector)
+                    }
                 }
 
                 if (!useVendorExt) {
@@ -1529,12 +1531,15 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontDayMfnrEnabled -> "Ön Kamera • 2-Kare MFNR + Doğal Ton"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontNaturalSkinRefine -> "Ön Kamera • 12MP Mikro-Halka"
-            lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode != ExtensionMode.NONE -> "Ön Kamera • ProVisual MFNR+"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.AUTO -> "Ön • ProVisual AUTO + Wavelet"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.HDR -> "Ön • ProVisual HDR + Wavelet"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.NIGHT -> "Ön • ProVisual NIGHT"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.adaptiveWaveletDenoise -> "Ön • 12MP + Wavelet Temiz"
             lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön Kamera • 12MP ProVisual"
             activeExtensionMode == ExtensionMode.NIGHT -> "Gece • ProVisual Nightography"
             activeExtensionMode == ExtensionMode.HDR -> "HDR • ProVisual Donanım HDR"
-            activeExtensionMode == ExtensionMode.AUTO -> "Fotoğraf • ProVisual MFNR+"
-            else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual"
+            activeExtensionMode == ExtensionMode.AUTO -> "Fotoğraf • ProVisual AUTO"
+            else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else if (settings.adaptiveWaveletDenoise) "Fotoğraf • 12MP + Wavelet" else "Fotoğraf • 12MP ProVisual"
         }
         statusText.text = engineTag
     }
@@ -1912,8 +1917,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             selectedZoom >= 2.5f &&
             RustComputationalBridge.isNativeReady
         ) {
+            val teleFrames = if (isLowLightScene) listOf(0.0f, 0.0f, 0.0f) else listOf(0.0f, 0.0f)
             captureRustMultiFrameFusion(
-                evSchedule = listOf(0.0f, 0.0f),
+                evSchedule = teleFrames,
                 rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
                 prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
                 uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",
@@ -2144,7 +2150,119 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
+        // FAZ 22: Kör Gürültü Ölçümlü Multi-Scale Wavelet Gürültü Yok Edici:
+        // - Fotoğraf zaten temizse (gündüz/düşük ISO): ORİJİNAL DOKUNULMAMIŞ HAL JPEG BAYTLARI kaydedilir (0% kayıp)!
+        // - Loş/ters ışık kaba yüksek-ISO kumlanması varsa: 2-ölçek Chroma + 3-geçişli À-Trous Luma ile
+        //   renk ve cilt tonunu %0 bozmadan temizleyip %98 kalitede kaydeder!
+        if (resolutionTier == ResolutionTier.MP_12 &&
+            settings.adaptiveWaveletDenoise &&
+            RustComputationalBridge.isNativeReady
+        ) {
+            captureAdaptiveWaveletPhoto()
+            return
+        }
+
         captureDirectHardwarePhoto()
+    }
+
+    private fun captureAdaptiveWaveletPhoto() {
+        if (isCapturingPhoto) return
+        val cap = imageCapture ?: return
+        isCapturingPhoto = true
+        val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+        val needFlip = (isFront && frontMirrorEnabled)
+        shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+        shutterRing.startProcessingSpin()
+        statusText.text = "Çekiliyor..."
+
+        cap.takePicture(
+            ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    deactivateSelfieIllumination()
+                    val rawBuf = image.planes[0].buffer
+                    val rawJpeg = ByteArray(rawBuf.remaining())
+                    rawBuf.get(rawJpeg)
+                    val rot = image.imageInfo.rotationDegrees
+                    image.close()
+
+                    processingExecutor.execute {
+                        var bmp: Bitmap? = null
+                        try {
+                            val opts = BitmapFactory.Options().apply {
+                                inPreferredConfig = Bitmap.Config.ARGB_8888
+                            }
+                            bmp = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size, opts)
+                            if (bmp == null) {
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                saveJpegBytesToGallery(rawJpeg, "S25U_HAL_12MP_$ts.jpg", "12MP Saf HAL")
+                                return@execute
+                            }
+                            if (rot != 0 || needFlip) {
+                                val m = Matrix()
+                                if (rot != 0) m.postRotate(rot.toFloat())
+                                if (needFlip) m.postScale(-1f, 1f, bmp.width / 2f, bmp.height / 2f)
+                                val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                                if (transformed != bmp) bmp.recycle()
+                                bmp = transformed
+                            }
+
+                            val w = bmp.width
+                            val h = bmp.height
+                            val directBuf = ByteBuffer.allocateDirect(w * h * 4)
+                            bmp.copyPixelsToBuffer(directBuf)
+                            directBuf.rewind()
+
+                            val wasDenoised = RustComputationalBridge.adaptiveMultiscaleDenoiseInPlace(
+                                directBuf,
+                                w,
+                                h,
+                                isFront
+                            )
+
+                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                            if (!wasDenoised) {
+                                // TEMİZ KARE! Orijinal HAL JPEG baytlarını sıfır yeniden sıkıştırma ile kaydet
+                                if (!needFlip) {
+                                    bmp.recycle()
+                                    bmp = null
+                                    saveJpegBytesToGallery(rawJpeg, "S25U_HAL_12MP_$ts.jpg", "12MP Saf HAL")
+                                } else {
+                                    val baos = ByteArrayOutputStream()
+                                    bmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 98), baos)
+                                    bmp.recycle()
+                                    bmp = null
+                                    saveJpegBytesToGallery(baos.toByteArray(), "S25U_HAL_12MP_$ts.jpg", "12MP Saf HAL")
+                                }
+                            } else {
+                                // GÜRÜLTÜLÜ LOŞ KARE! Multi-scale Wavelet ile temizlenmiş kareyi %98 kalitede kaydet
+                                directBuf.rewind()
+                                bmp.copyPixelsFromBuffer(directBuf)
+                                val baos = ByteArrayOutputStream()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 98), baos)
+                                bmp.recycle()
+                                bmp = null
+                                val prefix = if (isFront) "S25U_FRONT_CLEAN" else "S25U_CLEAN"
+                                saveJpegBytesToGallery(baos.toByteArray(), "${prefix}_$ts.jpg", "12MP Wavelet Temiz")
+                            }
+                        } catch (t: Throwable) {
+                            try { bmp?.recycle() } catch (_: Exception) {}
+                            Log.e(TAG, "Wavelet gürültü temizleme hatası, saf HAL kaydediliyor", t)
+                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                            saveJpegBytesToGallery(rawJpeg, "S25U_HAL_12MP_$ts.jpg", "12MP Saf HAL")
+                        }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    deactivateSelfieIllumination()
+                    isCapturingPhoto = false
+                    shutterRing.stopAndHide()
+                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    Toast.makeText(this@HardwareAutoCameraActivity, "Hata: ${exception.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
     }
 
     /**

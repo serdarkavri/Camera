@@ -15,10 +15,10 @@ class CameraSettingsStore(context: Context) {
 
     init {
         // Faz 16 kurulduğunda eski üst üste binen bozuk ayarları tek seferlik kusursuz varsayılanlara geçir
-        if (prefs.getInt("settings_schema_version", 0) < 21) {
+        if (prefs.getInt("settings_schema_version", 0) < 22) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 21)
+                .putInt("settings_schema_version", 22)
                 .apply()
         }
     }
@@ -160,12 +160,18 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("samsung_extensions_enabled", true)
         set(v) = prefs.edit().putBoolean("samsung_extensions_enabled", v).apply()
 
+
+    // --- 11. Faz 22 Kör Gürültü Ölçümlü Multi-Scale Wavelet Gürültü Yok Edici ---
+    var adaptiveWaveletDenoise: Boolean
+        get() = prefs.getBoolean("adaptive_wavelet_denoise", true)
+        set(v) = prefs.edit().putBoolean("adaptive_wavelet_denoise", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 21)
+            .putInt("settings_schema_version", 22)
             .apply()
     }
 }

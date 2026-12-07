@@ -937,6 +937,10 @@ impl NightSession {
                 });
         });
 
+        // FAZ 22: Karanlık 5x Telefoto / Gece / HDR karelerinde kalan 2px-8px yüksek ISO
+        // kumlanmasını sıfır renk kaymasıyla otomatik temizle (temiz kareye hiç dokunmaz).
+        super::portrait::adaptive_multiscale_denoise_in_place(out_rgba, w, h, mode == 3 || mode == 4);
+
         true
     }
 }

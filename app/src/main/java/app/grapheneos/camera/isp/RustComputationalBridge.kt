@@ -133,4 +133,12 @@ object RustComputationalBridge {
 
     // Faz 19: Zero-Color-Shift Shadow-Only Bilateral Luma & Chroma Denoiser (Face/Skin 100% Untouched)
     external fun denoiseShadowsOnlyInPlace(rgbaBuffer: ByteBuffer, width: Int, height: Int, strength: Float): Boolean
+
+    // Faz 22: Blind Noise-Adaptive Multi-Scale À-Trous Wavelet Denoiser (returns false if already clean -> 0 re-encode!)
+    external fun adaptiveMultiscaleDenoiseInPlace(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        isFront: Boolean
+    ): Boolean
 }

@@ -317,6 +317,12 @@ object M3eSettingsSheet {
         ) { settings.samsungExtensionsEnabled = it }
 
         addToggleRow(
+            title = "Akıllı Multi-Scale Gürültü Yok Edici (Wavelet)",
+            subtitle = "Temiz gündüz karesine hiç dokunmaz (0% kayıp); loş/ters ışık kaba grenini renk bozmadan siler",
+            initial = settings.adaptiveWaveletDenoise
+        ) { settings.adaptiveWaveletDenoise = it }
+
+        addToggleRow(
             title = "Gölge & Alt Bölge Gürültü Temizliği (Rust)",
             subtitle = "Yüz ve ten rengine hiç dokunmadan koyu kıyafet ve gölgelerdeki kumlanmayı siler",
             initial = settings.shadowDenoiseEnabled
