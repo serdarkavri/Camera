@@ -30,7 +30,7 @@ import kotlin.math.abs
  * Faz 28: Root + Aux Whitelist ile açılan gizli fiziksel sensörleri tarar ve SamsungVendorTagEngine uygular.
  */
 object HighResCamera2Capture {
-    private const val TAG = "HighResCam2Faz28"
+    private const val TAG = "HighResCam2Faz29"
 
     data class HighResSpec(
         val cameraId: String,
@@ -201,6 +201,18 @@ object HighResCamera2Capture {
                     { runnable -> handler.post(runnable) },
                     stateCb
                 )
+                settings?.let { st ->
+                    SamsungVendorTagEngine.buildSessionParameters(
+                        context = context,
+                        settings = st,
+                        device = device,
+                        cameraId = spec.cameraId,
+                        isVideo = false,
+                        isNight = false
+                    )?.let { sessionParams ->
+                        sessConfig.setSessionParameters(sessionParams)
+                    }
+                }
                 device.createCaptureSession(sessConfig)
             } else {
                 @Suppress("DEPRECATION")

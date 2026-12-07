@@ -42,7 +42,7 @@ import kotlin.math.roundToInt
  * - Selfie Işığı aktifken otomatik `-0.20 EV` pozlama koruması ile yüz patlamasını önler.
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2Faz28"
+    private const val TAG = "BurstMfnrCam2Faz29"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -55,6 +55,7 @@ object BurstMfnrCamera2Capture {
         frontMirror: Boolean,
         jpegQuality: Int,
         isSelfieLightActive: Boolean = false,
+        isLowLight: Boolean = false,
         settings: CameraSettingsStore? = null,
         onProgress: (done: Int, total: Int) -> Unit,
         onProcessingStart: () -> Unit
@@ -284,6 +285,20 @@ object BurstMfnrCamera2Capture {
                     { runnable -> handler.post(runnable) },
                     stateCb
                 )
+                settings?.let { st ->
+                    SamsungVendorTagEngine.buildSessionParameters(
+                        context = context,
+                        settings = st,
+                        device = device,
+                        cameraId = camId,
+                        isVideo = false,
+                        isNight = (rustMode == RustComputationalBridge.MODE_NIGHT_HDR ||
+                            rustMode == RustComputationalBridge.MODE_SELFIE_NIGHT ||
+                            isLowLight)
+                    )?.let { sessionParams ->
+                        sessConfig.setSessionParameters(sessionParams)
+                    }
+                }
                 device.createCaptureSession(sessConfig)
             } else {
                 @Suppress("DEPRECATION")
@@ -302,7 +317,8 @@ object BurstMfnrCamera2Capture {
             // zifiri karanlık arka Gece'de hafif +0.20 EV!
             val desiredEvBoost = when {
                 isSelfieLightActive && isFront -> -0.20f
-                rustMode == RustComputationalBridge.MODE_NIGHT_HDR -> 0.20f
+                rustMode == RustComputationalBridge.MODE_NIGHT_HDR -> 0.35f
+                isLowLight -> 0.30f
                 else -> 0.0f
             }
             val targetEvIndex = aeCompRange?.let { rng ->
@@ -322,7 +338,7 @@ object BurstMfnrCamera2Capture {
                 req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                req.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ)
+                req.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
                 targetEvIndex?.let { req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, it) }
                 bestFpsRange?.let { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                 if (supportsOis) {
@@ -374,8 +390,7 @@ object BurstMfnrCamera2Capture {
                         )
                         val aeReady = (ae == null ||
                             ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-                            ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
-                            ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
+                            ae == CaptureResult.CONTROL_AE_STATE_LOCKED)
                         val awbReady = (awb == null ||
                             awb == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
                             awb == CaptureResult.CONTROL_AWB_STATE_LOCKED)
@@ -401,7 +416,7 @@ object BurstMfnrCamera2Capture {
                 set(CaptureRequest.CONTROL_AE_LOCK, true)
                 set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
                 set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
                 set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
                 set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)

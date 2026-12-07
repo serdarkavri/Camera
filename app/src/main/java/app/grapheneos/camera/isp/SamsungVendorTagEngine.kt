@@ -3,21 +3,24 @@ package app.grapheneos.camera.isp
 import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.os.Build
 import android.util.Log
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * FAZ 28: Tip-Güvenli Samsung ProVisual & Qualcomm CamX Vendor Tag Keşif ve Enjeksiyon Motoru.
- * - Sadece cihazın HAL'ı tarafından `availableCaptureRequestKeys` içinde gerçekten ilan edilen
- *   anahtarları kullanır -> farklı One UI sürümlerinde veya rootsuz cihazlarda ASLA çökmez!
+ * FAZ 29: Tip-Güvenli Samsung ProVisual & Qualcomm CamX `sessionParameters` MCTF 3DNR Enjeksiyon Motoru.
+ * - `CameraCharacteristics.availableSessionKeys` ve `availableCaptureRequestKeys` listelerini tarar;
+ *   `org.codeaurora.qcamera3.sessionParameters.enableMCTFwithReferenceFrame` anahtarını gerçek
+ *   `SessionConfiguration.setSessionParameters(CaptureRequest)` paketine yerleştirir!
  */
 @SuppressLint("UnsafeOptInUsageError")
 object SamsungVendorTagEngine {
-    private const val TAG = "VendorTagEngineFaz28"
+    private const val TAG = "VendorTagEngineFaz29"
 
     data class DiscoveredVendorKeys(
         val samsungLiveHdr: CaptureRequest.Key<*>? = null,
@@ -25,6 +28,7 @@ object SamsungVendorTagEngine {
         val samsungShootingMode: CaptureRequest.Key<*>? = null,
         val qcomMctf3dnr: CaptureRequest.Key<*>? = null,
         val qcomSharpness: CaptureRequest.Key<*>? = null,
+        val sessionParameterKeys: List<CaptureRequest.Key<*>> = emptyList(),
         val allMatchedNames: List<String> = emptyList()
     ) {
         val count: Int get() = allMatchedNames.size
@@ -34,6 +38,10 @@ object SamsungVendorTagEngine {
 
     fun inspectSupportedVendorKeys(chars: CameraCharacteristics): List<String> {
         return discoverFromCharacteristics(chars).allMatchedNames
+    }
+
+    fun inspectSupportedSessionKeys(chars: CameraCharacteristics): List<String> {
+        return discoverFromCharacteristics(chars).sessionParameterKeys.map { it.name }
     }
 
     fun getKeysForCamera(context: Context, cameraId: String): DiscoveredVendorKeys {
@@ -65,11 +73,27 @@ object SamsungVendorTagEngine {
     }
 
     private fun discoverFromCharacteristics(chars: CameraCharacteristics): DiscoveredVendorKeys {
-        val avail = try {
+        val reqKeys = try {
             chars.availableCaptureRequestKeys
         } catch (_: Exception) {
             null
-        } ?: return DiscoveredVendorKeys()
+        } ?: emptyList()
+
+        val sessKeys = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                chars.availableSessionKeys ?: emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        val combined = LinkedHashMap<String, CaptureRequest.Key<*>>()
+        for (k in sessKeys) combined[k.name] = k
+        for (k in reqKeys) combined.putIfAbsent(k.name, k)
+
+        val sessionKeyNames = sessKeys.map { it.name }.toSet()
 
         var liveHdr: CaptureRequest.Key<*>? = null
         var mfnr: CaptureRequest.Key<*>? = null
@@ -77,44 +101,56 @@ object SamsungVendorTagEngine {
         var mctf: CaptureRequest.Key<*>? = null
         var sharpness: CaptureRequest.Key<*>? = null
         val matched = mutableListOf<String>()
+        val matchedSessionKeys = mutableListOf<CaptureRequest.Key<*>>()
 
-        for (key in avail) {
-            val name = key.name
+        for ((name, key) in combined) {
             val low = name.lowercase()
+            val isSessionKey = sessionKeyNames.contains(name) || low.contains(".sessionparameters.")
+            var used = false
+
             when {
                 liveHdr == null && (low == "samsung.android.control.livehdrlevel" ||
                     low == "samsung.android.control.livehdrmode" ||
                     (low.contains("samsung") && low.contains("livehdr"))) -> {
                     liveHdr = key
-                    matched.add(name)
+                    used = true
                 }
                 mfnr == null && ((low.contains("samsung") && (low.contains("dynamicshot") || low.contains("multiframe"))) ||
                     (low.contains("org.quic.camera") && low.contains("mfnr"))) -> {
                     mfnr = key
-                    matched.add(name)
+                    used = true
                 }
                 shootingMode == null && (low == "samsung.android.control.shootingmode") -> {
                     shootingMode = key
-                    matched.add(name)
+                    used = true
                 }
                 mctf == null && (low.contains("mctf") ||
                     (low.contains("qcamera3") && low.contains("temporal") && low.contains("nr"))) -> {
                     mctf = key
-                    matched.add(name)
+                    used = true
                 }
                 sharpness == null && (low == "org.codeaurora.qcamera3.sharpness.strength" ||
                     low == "samsung.android.control.sharpness") -> {
                     sharpness = key
-                    matched.add(name)
+                    used = true
+                }
+            }
+
+            if (used) {
+                matched.add(name)
+                if (isSessionKey) {
+                    matchedSessionKeys.add(key)
                 }
             }
         }
+
         return DiscoveredVendorKeys(
             samsungLiveHdr = liveHdr,
             samsungMfnrOrDynamicShot = mfnr,
             samsungShootingMode = shootingMode,
             qcomMctf3dnr = mctf,
             qcomSharpness = sharpness,
+            sessionParameterKeys = matchedSessionKeys,
             allMatchedNames = matched
         )
     }
@@ -155,6 +191,41 @@ object SamsungVendorTagEngine {
         }
     }
 
+    /**
+     * FAZ 29: `SessionConfiguration.setSessionParameters(CaptureRequest)` için oturum düzeyinde
+     * Qualcomm `enableMCTFwithReferenceFrame = 1` ve Samsung oturum anahtarlarını oluşturur!
+     */
+    fun buildSessionParameters(
+        context: Context,
+        settings: CameraSettingsStore,
+        device: CameraDevice,
+        cameraId: String,
+        isVideo: Boolean,
+        isNight: Boolean
+    ): CaptureRequest? {
+        if (!settings.rootVendorTagInjection) return null
+        val keys = getKeysForCamera(context, cameraId)
+        if (keys.sessionParameterKeys.isEmpty() && keys.qcomMctf3dnr == null) return null
+
+        return try {
+            val template = if (isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            val reqBuilder = device.createCaptureRequest(template)
+            for (sKey in keys.sessionParameterKeys) {
+                setIntKeySafe(reqBuilder, sKey, 1)
+            }
+            if (keys.qcomMctf3dnr != null) {
+                setIntKeySafe(reqBuilder, keys.qcomMctf3dnr, 1)
+            }
+            if (isNight || isVideo) {
+                setIntKeySafe(reqBuilder, keys.samsungLiveHdr, 1)
+            }
+            reqBuilder.build()
+        } catch (e: Exception) {
+            Log.w(TAG, "SessionParameters oluşturma atlandı", e)
+            null
+        }
+    }
+
     fun applyToCamera2Builder(
         context: Context,
         settings: CameraSettingsStore,
@@ -168,10 +239,13 @@ object SamsungVendorTagEngine {
         if (keys.count == 0) return
         try {
             setIntKeySafe(builder, keys.samsungLiveHdr, 1)
+            // MCTF zamansal 3DNR hem Video hem Fotoğraf/Gece oturumlarında aktif!
+            setIntKeySafe(builder, keys.qcomMctf3dnr, 1)
             if (isVideo || isNight) {
-                setIntKeySafe(builder, keys.qcomMctf3dnr, 1)
+                setIntKeySafe(builder, keys.samsungMfnrOrDynamicShot, 1)
+            } else {
+                setIntKeySafe(builder, keys.samsungMfnrOrDynamicShot, 1)
             }
-            setIntKeySafe(builder, keys.samsungMfnrOrDynamicShot, 1)
         } catch (e: Exception) {
             Log.w(TAG, "Camera2 vendor tag enjeksiyonu atlandı", e)
         }
@@ -190,8 +264,14 @@ object SamsungVendorTagEngine {
         if (keys.count == 0) return
         try {
             setIntKeyInteropSafe(ext, keys.samsungLiveHdr, 1)
+            // CameraX `Preview.Builder` üzerinden `SessionConfiguration.setSessionParameters` içine
+            // `enableMCTFwithReferenceFrame = 1` aktarılır (Video + Fotoğraf 3DNR)!
+            setIntKeyInteropSafe(ext, keys.qcomMctf3dnr, 1)
+            for (sKey in keys.sessionParameterKeys) {
+                setIntKeyInteropSafe(ext, sKey, 1)
+            }
             if (isVideo) {
-                setIntKeyInteropSafe(ext, keys.qcomMctf3dnr, 1)
+                setIntKeyInteropSafe(ext, keys.samsungMfnrOrDynamicShot, 1)
             }
         } catch (e: Exception) {
             Log.w(TAG, "CameraX vendor tag enjeksiyonu atlandı", e)

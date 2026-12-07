@@ -17,16 +17,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * FAZ 28: Çift Modlu (Rootlu + Rootsuz) Samsung S25 Ultra / Snapdragon 8 Elite Kamera Köprüsü.
- * - Rootsuz cihazlarda tüm çağrılar sıfır gecikme ile pas geçilir (hata/çökme riski %0).
- * - Rootlu cihazlarda (Magisk / KernelSU / APatch):
- *   1) Paket adını Samsung/Qualcomm yardımcı kamera (Aux) beyaz listesine dinamik olarak ekler.
- *   2) `SYSTEM_CAMERA` ve Magisk/KSU modül durumunu doğrular.
- *   3) 6–8 kare Burst MFNR ve 4K60 video kaydında Oryon V2 işlemci önceliğini güvenli biçimde yükseltir.
- *   4) Tüm fiziksel lensleri, 50MP/200MP/RAW yeteneklerini ve Samsung/Qualcomm Vendor Tag'lerini raporlar.
+ * FAZ 29: Çift Modlu (Rootlu + Rootsuz) Samsung S25 Ultra / Snapdragon 8 Elite Kamera Köprüsü.
+ * - `app.grapheneos.camera.dev` (ve diğer varyantlar) için `/system/priv-app` systemless
+ *   senkronizasyonu yaparak `android.permission.SYSTEM_CAMERA` ayrıcalığını açar.
+ * - Rootsuz cihazlarda sıfır gecikme ile pas geçilir.
  */
 object RootPrivilegedCameraBridge {
-    private const val TAG = "RootCamBridgeFaz28"
+    private const val TAG = "RootCamBridgeFaz29"
 
     @Volatile
     var isProbeComplete: Boolean = false
@@ -42,6 +39,10 @@ object RootPrivilegedCameraBridge {
 
     @Volatile
     var isRootModuleInstalled: Boolean = false
+        private set
+
+    @Volatile
+    var isPrivAppApkStaged: Boolean = false
         private set
 
     @Volatile
@@ -68,7 +69,7 @@ object RootPrivilegedCameraBridge {
         return paths.any { File(it).exists() }
     }
 
-    private fun runSuCommandBlocking(command: String, timeoutMs: Long = 1600L): Pair<Boolean, String> {
+    private fun runSuCommandBlocking(command: String, timeoutMs: Long = 2000L): Pair<Boolean, String> {
         var proc: java.lang.Process? = null
         return try {
             proc = ProcessBuilder("su", "-c", command)
@@ -122,8 +123,9 @@ object RootPrivilegedCameraBridge {
                             "elif [ -d /data/adb/ap ]; then echo APATCH; " +
                             "elif [ -d /data/adb/magisk ]; then echo MAGISK; " +
                             "else echo SU; fi; " +
-                            "if [ -d /data/adb/modules/s25u_rustisp_cambridge ]; then echo MOD_OK; else echo MOD_NONE; fi",
-                        1500L
+                            "if [ -d /data/adb/modules/s25u_rustisp_cambridge ]; then echo MOD_OK; else echo MOD_NONE; fi; " +
+                            "if [ -f /data/adb/modules/s25u_rustisp_cambridge/system/priv-app/GrapheneOSCameraDev/GrapheneOSCameraDev.apk ]; then echo PRIV_STAGED; fi",
+                        1600L
                     )
                     val backend = when {
                         envOut.contains("KSU") -> "KernelSU"
@@ -132,12 +134,18 @@ object RootPrivilegedCameraBridge {
                         else -> "Root SU"
                     }
                     isRootModuleInstalled = envOut.contains("MOD_OK")
-                    rootBackendLabel = if (isSystemCameraPrivileged) {
-                        "$backend • SYSTEM_CAMERA"
-                    } else if (isRootModuleInstalled) {
-                        "$backend • Modül Aktif"
-                    } else {
-                        "$backend • Aktif"
+                    isPrivAppApkStaged = envOut.contains("PRIV_STAGED")
+
+                    // Modül kuruluysa kurulu APK'yı `/system/priv-app/GrapheneOSCameraDev/` içine senkronize et
+                    if (isRootModuleInstalled) {
+                        syncPrivilegedApkAndGrant(appCtx)
+                    }
+
+                    rootBackendLabel = when {
+                        isSystemCameraPrivileged -> "$backend • SYSTEM_CAMERA"
+                        isRootModuleInstalled && isPrivAppApkStaged -> "$backend • Modül + PrivApp Hazır"
+                        isRootModuleInstalled -> "$backend • Modül Aktif"
+                        else -> "$backend • Aktif"
                     }
 
                     applyAuxCameraWhitelistIfNeeded(appCtx.packageName)
@@ -158,6 +166,40 @@ object RootPrivilegedCameraBridge {
     fun recheckAsync(context: Context, settings: CameraSettingsStore, onReady: () -> Unit) {
         probeStarted.set(false)
         initializeAsync(context, settings, onReady)
+    }
+
+    /**
+     * Kurulu `app.grapheneos.camera.dev` APK'sını modülün `system/priv-app/GrapheneOSCameraDev/`
+     * dizinine kopyalar ve SELinux bağlamını `u:object_r:system_file:s0` olarak ayarlar.
+     * Böylece imza uyuşmazlığı olmadan yeniden başlatma sonrası `SYSTEM_CAMERA` izni açılır!
+     */
+    private fun syncPrivilegedApkAndGrant(appCtx: Context) {
+        val srcApk = appCtx.applicationInfo?.sourceDir ?: return
+        if (!srcApk.startsWith("/data/app/")) return
+        val pkg = appCtx.packageName.replace(Regex("[^a-zA-Z0-9._]"), "")
+        val modDir = "/data/adb/modules/s25u_rustisp_cambridge"
+        val dstDir = "$modDir/system/priv-app/GrapheneOSCameraDev"
+        val dstApk = "$dstDir/GrapheneOSCameraDev.apk"
+
+        val cmd = """
+            if [ -f "$srcApk" ] && [ -d "$modDir" ]; then
+                mkdir -p "$dstDir"
+                SRC_SZ=$(stat -c %s "$srcApk" 2>/dev/null || wc -c < "$srcApk")
+                DST_SZ=$(stat -c %s "$dstApk" 2>/dev/null || echo 0)
+                if [ "${'$'}SRC_SZ" != "${'$'}DST_SZ" ]; then
+                    cp -f "$srcApk" "$dstApk"
+                    chmod 0644 "$dstApk"
+                    chown 0:0 "$dstApk" 2>/dev/null || true
+                    chcon -R u:object_r:system_file:s0 "$modDir/system" 2>/dev/null || true
+                fi
+            fi
+            pm grant "$pkg" android.permission.SYSTEM_CAMERA 2>/dev/null || true
+            pm grant "$pkg" android.permission.CAMERA_OPEN_CLOSE_LISTENER 2>/dev/null || true
+        """.trimIndent()
+        val (ok, _) = runSuCommandBlocking(cmd, 2500L)
+        if (ok) {
+            isPrivAppApkStaged = true
+        }
     }
 
     private fun applyAuxCameraWhitelistIfNeeded(pkgName: String) {
@@ -207,8 +249,13 @@ object RootPrivilegedCameraBridge {
         val sb = StringBuilder()
         sb.appendLine("• Çalışma Modu: ${if (isActive(settings)) "ROOT PROVISUAL AKTİF" else "ROOTSUZ / STANDART"}")
         sb.appendLine("• Root Altyapısı: $rootBackendLabel")
-        sb.appendLine("• SYSTEM_CAMERA İzni: ${if (isSystemCameraPrivileged) "AÇIK (Sistem Ayrıcalıklı)" else "Kapalı (Modül ile açılabilir)"}")
-        sb.appendLine("• Magisk/KSU Modülü: ${if (isRootModuleInstalled) "Kurulu (s25u_rustisp_cambridge)" else "Kurulu Değil"}")
+        val sysCamStatus = when {
+            isSystemCameraPrivileged -> "AÇIK (Sistem Ayrıcalıklı)"
+            isRootModuleInstalled && isPrivAppApkStaged -> "HAZIR (Yeniden başlatınca aktifleşir)"
+            else -> "Kapalı (v29 modülü flaşlayıp yeniden başlatın)"
+        }
+        sb.appendLine("• SYSTEM_CAMERA İzni: $sysCamStatus")
+        sb.appendLine("• KernelSU/Magisk Modülü: ${if (isRootModuleInstalled) "Kurulu (s25u_rustisp_cambridge)" else "Kurulu Değil"}")
         sb.appendLine("• Paket Kimliği: ${context.packageName}")
         sb.appendLine()
 
@@ -226,6 +273,7 @@ object RootPrivilegedCameraBridge {
             sb.appendLine("─── TESPİT EDİLEN SENSÖRLER (${allIds.size}) ───")
             var totalVendorTags = 0
             val sampleTags = LinkedHashSet<String>()
+            val sessionTags = LinkedHashSet<String>()
 
             for (id in allIds) {
                 val chars = try {
@@ -265,17 +313,19 @@ object RootPrivilegedCameraBridge {
                 )
 
                 val vTags = SamsungVendorTagEngine.inspectSupportedVendorKeys(chars)
+                val sTags = SamsungVendorTagEngine.inspectSupportedSessionKeys(chars)
                 totalVendorTags += vTags.size
-                vTags.take(6).forEach { sampleTags.add(it) }
+                vTags.forEach { sampleTags.add(it) }
+                sTags.forEach { sessionTags.add(it) }
             }
 
             sb.appendLine()
-            sb.appendLine("─── SAMSUNG / QUALCOMM VENDOR TAGS ───")
-            sb.appendLine("• Eşleşen Aktif Vendor Anahtarı: $totalVendorTags")
-            if (sampleTags.isNotEmpty()) {
-                sampleTags.take(10).forEach { sb.appendLine("  - $it") }
-            } else {
-                sb.appendLine("  (Standart HAL: Magisk/KSU modülü flaşlanınca gizli Samsung/CamX tag'leri açılır)")
+            sb.appendLine("─── SESSION PARAMETERS & VENDOR TAGS ───")
+            sb.appendLine("• Session MCTF / CamX Anahtarı: ${sessionTags.size}")
+            sessionTags.forEach { sb.appendLine("  [SESSION] $it") }
+            sb.appendLine("• Toplam Eşleşen Vendor Anahtarı: $totalVendorTags")
+            sampleTags.filterNot { sessionTags.contains(it) }.take(8).forEach {
+                sb.appendLine("  - $it")
             }
         } catch (e: Exception) {
             sb.appendLine("Sensör tarama hatası: ${e.message}")

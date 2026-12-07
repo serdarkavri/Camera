@@ -18,9 +18,9 @@ class CameraSettingsStore(context: Context) {
         if (curVer < 23) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 28)
+                .putInt("settings_schema_version", 29)
                 .apply()
-        } else if (curVer < 28) {
+        } else if (curVer < 29) {
             // Faz 25 yükseltmesi: kişisel tercihleri koruyarak Vizör-3DNR Burst + Wavelet'i aktif et
             prefs.edit()
                 .putBoolean("true_yuv_burst_mfnr", true)
@@ -28,7 +28,7 @@ class CameraSettingsStore(context: Context) {
                 .putBoolean("shadow_denoise_enabled", false)
                 .putBoolean("front_day_mfnr_enabled", false)
                 .putBoolean("pro_clarity", false)
-                .putInt("settings_schema_version", 28)
+                .putInt("settings_schema_version", 29)
                 .apply()
         }
     }
@@ -207,7 +207,7 @@ class CameraSettingsStore(context: Context) {
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 28)
+            .putInt("settings_schema_version", 29)
             .apply()
     }
 }

@@ -573,8 +573,8 @@ object M3eSettingsSheet {
         }
 
         addToggleRow(
-            title = "Samsung / Qualcomm Vendor Tag Enjeksiyonu",
-            subtitle = "HAL'ın ilan ettiği Live HDR, donanım MFNR ve Video MCTF 3DNR anahtarlarını dinamik uygular",
+            title = "SessionParameters MCTF 3DNR & Vendor Tag",
+            subtitle = "SessionConfiguration içine enableMCTFwithReferenceFrame=1 ve Samsung Live HDR anahtarlarını enjekte eder",
             initial = settings.rootVendorTagInjection,
             requiresRebind = true
         ) { settings.rootVendorTagInjection = it }

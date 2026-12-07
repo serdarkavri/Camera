@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz28"
+        private const val TAG = "M3eHardwareFaz29"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -2351,7 +2351,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 false
                             }
 
-                            val wasDetailEnhanced = if (settings.trueDetailSkinEngine) {
+                            // FAZ 29: Tek-kare ProVisual HAL zaten temizse (!wasDenoised),
+                            // ikinci JPEG sıkıştırması ve gölge koyulaştırması YAPILMAZ -> 7977/7987.jpg netliği korunur!
+                            val wasDetailEnhanced = if (wasDenoised && settings.trueDetailSkinEngine) {
                                 directBuf.rewind()
                                 RustComputationalBridge.enhanceTrueDetailNaturalSkinInPlace(
                                     directBuf,
@@ -2446,6 +2448,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     frontMirror = mirror,
                     jpegQuality = quality,
                     isSelfieLightActive = (useSelfieLight && isFront),
+                    isLowLight = isLowLightScene,
                     settings = settings,
                     onProgress = { done, total ->
                         runOnUiThread {
