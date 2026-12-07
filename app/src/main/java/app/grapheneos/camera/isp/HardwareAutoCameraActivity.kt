@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz26"
+        private const val TAG = "M3eHardwareFaz27"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1383,6 +1383,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     val targetSize = findBestResolutionForTier(ResolutionTier.MP_12)
                     if (targetSize != null) {
                         val resSelector = ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                             .setResolutionStrategy(
                                 ResolutionStrategy(
                                     targetSize,
@@ -1392,6 +1393,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                             .build()
                         capBuilder.setResolutionSelector(resSelector)
                     }
+                } else {
+                    // FAZ 27: Samsung ProVisual Extension açıkken de DAİMA tam 12MP 4:3 en yüksek çözünürlüğü iste!
+                    val extResSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                        .build()
+                    capBuilder.setResolutionSelector(extResSelector)
                 }
 
                 if (!useVendorExt) {
@@ -1574,7 +1582,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             photoSubMode == PhotoSubMode.NIGHT -> if (settings.trueYuvBurstMfnr) "Gece • 8-Kare YUV Burst MFNR" else "Gece • ProVisual + Rust"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
-            selectedZoom >= 2.5f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Tele-Füzyon"
+            selectedZoom >= 2.5f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Pro Detay"
             selectedZoom >= 1.8f -> "Fotoğraf • 2x ProVisual"
             resolutionTier == ResolutionTier.MP_200 -> if (native200MpSpec != null) "200MP • Sensör Ultra-HD" else "200MP→48MP • Rust MFSR"
             resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
@@ -1963,30 +1971,24 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
-        // FAZ 23: 3x / 5x Telefoto -> loş ortamda 6-kare sıkıştırmasız YUV Burst MFNR!
+        // FAZ 27: 3x / 5x Telefoto:
+        // - Gündüz/normal ışıkta (>=54) 3-kare sıralı çekim rüzgarlı yapraklarda ve elde çekimde
+        //   detay kaybına yol açtığı için anında tek-kare MAXIMIZE_QUALITY HAL + Pro Mikro-Detay kullanılır!
+        // - Yalnızca gerçek loş/karanlık ortamda (<54) 6-kare sıkıştırmasız YUV Burst MFNR çalışır.
         if (lensFacing == CameraSelector.LENS_FACING_BACK &&
             resolutionTier == ResolutionTier.MP_12 &&
             selectedZoom >= 2.5f &&
+            liveSceneLuma < 54f &&
+            settings.trueYuvBurstMfnr &&
             RustComputationalBridge.isNativeReady
         ) {
-            if (settings.trueYuvBurstMfnr && isLowLightScene) {
-                captureTrueYuvBurstMfnr(
-                    frameCount = 6,
-                    rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
-                    prefix = "S25U_TELE6_${String.format(Locale.US, "%.0fx", selectedZoom)}",
-                    uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} 6-Kare YUV",
-                    useSelfieLight = false
-                )
-            } else {
-                captureRustMultiFrameFusion(
-                    evSchedule = listOf(0.0f, 0.0f, 0.0f),
-                    rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
-                    prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
-                    uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",
-                    useGyroWait = false,
-                    useSelfieLight = false
-                )
-            }
+            captureTrueYuvBurstMfnr(
+                frameCount = 6,
+                rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
+                prefix = "S25U_TELE6_${String.format(Locale.US, "%.0fx", selectedZoom)}",
+                uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} 6-Kare Loş Tele",
+                useSelfieLight = false
+            )
             return
         }
 

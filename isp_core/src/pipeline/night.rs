@@ -1081,13 +1081,10 @@ impl NightSession {
 
         // FAZ 23: 5+ sıkıştırmasız YUV karesi birleştirildiyse optik SNR zaten 2.5x-2.8x artmıştır;
         // yüz dokusunu bozan luma bulanıklaştırma yerine yalnızca renk (chroma) kalıntısı temizlenir!
-        if self.frames.len() >= 5 {
-            super::portrait::clean_chroma_only_in_place(out_rgba, w, h);
-            super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 3 || mode == 4);
-        } else {
-            super::portrait::adaptive_multiscale_denoise_in_place(out_rgba, w, h, mode == 3 || mode == 4);
-            super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 3 || mode == 4);
-        }
+        // FAZ 27: Çok-kare füzyon sonrası %100 luma-korumalı Chroma temizliği + Pro Mikro-Detay
+        // (Yaprak/tuğla/yazı dokularını suluboya yapan uzamsal luma bulanıklaştırma KALDIRILDI!)
+        super::portrait::clean_chroma_only_in_place(out_rgba, w, h);
+        super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 3 || mode == 4);
 
         true
     }
