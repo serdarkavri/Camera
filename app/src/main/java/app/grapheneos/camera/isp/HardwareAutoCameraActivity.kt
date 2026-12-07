@@ -68,6 +68,7 @@ import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.MediaStoreOutputOptions
@@ -100,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz20"
+        private const val TAG = "M3eHardwareFaz21"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -221,6 +222,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     private var selectedFps: Int = 30
     private var use4kVideo: Boolean = true
     private var activeVideoIsHdr10: Boolean = false
+    private var activeExtensionMode: Int = ExtensionMode.NONE
     private var frontMirrorEnabled: Boolean = false
     private var isProDrawerOpen: Boolean = false
     private var isRecording: Boolean = false
@@ -1006,6 +1008,41 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
+     * FAZ 21: Samsung ProVisual Vendor Extensions (AUTO / NIGHT / HDR) Seçicisi:
+     * - Ön kamerada daima donanım MFNR + düşük ışık/ters ışık motorunu açar (tek karedeki yüksek ISO grenini bitirir!).
+     * - Arka kamerada yalnızca 1× çekimde (0.9x..1.4x) açılır; .6x / 2x / 3x / 5x çoklu-lens zoom asla kısıtlanmaz.
+     */
+    private fun resolveExtensionSelector(baseSelector: CameraSelector): Pair<CameraSelector, Int> {
+        if (isVideoMode || !settings.samsungExtensionsEnabled) {
+            return baseSelector to ExtensionMode.NONE
+        }
+        val extMgr = extensionsManager ?: return baseSelector to ExtensionMode.NONE
+        val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+        // Arka kamerada .6x / 2x / 3x / 5x lenslerde çoklu kamera oturumunu koru
+        if (!isFront && (selectedZoom < 0.90f || selectedZoom > 1.45f)) {
+            return baseSelector to ExtensionMode.NONE
+        }
+        // Portre modunda Rust Anatomik Bokeh çalışsın; Fotoğraf/Gece/HDR'de ProVisual Extension kullan
+        val candidates = when (photoSubMode) {
+            PhotoSubMode.NIGHT -> listOf(ExtensionMode.NIGHT, ExtensionMode.AUTO)
+            PhotoSubMode.HDR -> listOf(ExtensionMode.HDR, ExtensionMode.AUTO)
+            PhotoSubMode.PHOTO -> listOf(ExtensionMode.AUTO)
+            PhotoSubMode.PORTRAIT -> if (isFront) listOf(ExtensionMode.AUTO) else emptyList()
+        }
+        for (mode in candidates) {
+            try {
+                if (extMgr.isExtensionAvailable(baseSelector, mode)) {
+                    return extMgr.getExtensionEnabledCameraSelector(baseSelector, mode) to mode
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "ExtensionMode($mode) sorgusu atlandı", e)
+            }
+        }
+        return baseSelector to ExtensionMode.NONE
+    }
+
+
+    /**
      * Uyarlanabilir Zero-Copy Rust Önizleme Analizcisi:
      * - Histogram / Zebra / Focus Peaking açıksa ~7 FPS (140ms) canlı analiz;
      * - Araçlar kapalıysa yalnızca 2 FPS (450ms) düşük ışık/parlama takibi (sıfıra yakın pil yükü).
@@ -1100,7 +1137,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         lastVideoTuningLowLight = false
         lastVideoTuningHighFlare = false
 
-        val finalSelector = buildCameraSelector()
+        val baseSelector = buildCameraSelector()
+        val (finalSelector, chosenExtMode) = resolveExtensionSelector(baseSelector)
+        activeExtensionMode = chosenExtMode
+        val useVendorExt = (chosenExtMode != ExtensionMode.NONE)
         val previewAspectStrategy = if (isVideoMode) {
             AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
         } else {
@@ -1303,6 +1343,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     capBuilder.setResolutionSelector(resSelector)
                 }
 
+                if (!useVendorExt) {
                 val capExt = Camera2Interop.Extender(capBuilder)
                 capExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AF_MODE,
@@ -1384,6 +1425,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
                     )
                 }
+                } // end if (!useVendorExt)
 
                 imageCapture = capBuilder.build()
                 // KRİTİK (FAZ 10): Fotoğraf modunda Histogram / Zebra / Focus Peaking AÇIKKEN BİLE
@@ -1391,7 +1433,18 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 // Böylece S25 Ultra ProVisual HAL tam kalite donanım MFNR + HDR her zaman %100 çalışır.
                 imageAnalysis = null
                 lastHighlightGuardAppliedLowLight = null
-                camera = provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
+                camera = try {
+                    provider.bindToLifecycle(this, finalSelector, preview, imageCapture)
+                } catch (extBindErr: Exception) {
+                    if (useVendorExt) {
+                        Log.w(TAG, "ProVisual Extension bağlanamadı, standart HAL'a düşülüyor", extBindErr)
+                        activeExtensionMode = ExtensionMode.NONE
+                        provider.unbindAll()
+                        provider.bindToLifecycle(this, baseSelector, preview, imageCapture)
+                    } else {
+                        throw extBindErr
+                    }
+                }
             }
 
             if (!isVideoMode && settings.highlightGuardEv && !userManuallyAdjustedEv &&
@@ -1476,7 +1529,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontDayMfnrEnabled -> "Ön Kamera • 2-Kare MFNR + Doğal Ton"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontNaturalSkinRefine -> "Ön Kamera • 12MP Mikro-Halka"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode != ExtensionMode.NONE -> "Ön Kamera • ProVisual MFNR+"
             lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön Kamera • 12MP ProVisual"
+            activeExtensionMode == ExtensionMode.NIGHT -> "Gece • ProVisual Nightography"
+            activeExtensionMode == ExtensionMode.HDR -> "HDR • ProVisual Donanım HDR"
+            activeExtensionMode == ExtensionMode.AUTO -> "Fotoğraf • ProVisual MFNR+"
             else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual"
         }
         statusText.text = engineTag
@@ -1485,10 +1542,18 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
     private fun selectOpticalLens(requestedZoom: Float, animateChip: Boolean = true) {
         // S25 Ultra'da mantıksal çoklu kamera (ID 0) üzerinde kalmak ProVisual HAL'ın
         // 3x/5x çok kareli telefoto MFNR + OIS birleştirmesini aktif tutar.
+        val wasUsingExt = (activeExtensionMode != ExtensionMode.NONE)
+        val wantsMultiLens = (requestedZoom < 0.90f || requestedZoom > 1.45f)
         boundPhysicalCameraId = null
         selectedZoom = requestedZoom
-        applyLogicalZoomInstant(requestedZoom)
-        syncHardwareCapabilities()
+        if (lensFacing == CameraSelector.LENS_FACING_BACK && !isVideoMode && settings.samsungExtensionsEnabled &&
+            ((wasUsingExt && wantsMultiLens) || (!wasUsingExt && !wantsMultiLens))
+        ) {
+            bindCurrentMode()
+        } else {
+            applyLogicalZoomInstant(requestedZoom)
+            syncHardwareCapabilities()
+        }
 
         refreshLensChips()
         if (animateChip) {
@@ -1661,7 +1726,14 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         when (photoSubMode) {
             PhotoSubMode.NIGHT -> {
-                if (isFront) {
+                if (activeExtensionMode == ExtensionMode.NIGHT) {
+                    if (isFront && useIllum) {
+                        activateSelfieIllumination()
+                        mainHandler.postDelayed({ captureDirectHardwarePhoto() }, 240L)
+                    } else {
+                        captureDirectHardwarePhoto()
+                    }
+                } else if (isFront) {
                     captureRustMultiFrameFusion(
                         evSchedule = listOf(0.0f, 0.0f),
                         rustMode = RustComputationalBridge.MODE_SELFIE_NIGHT,
@@ -1682,7 +1754,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     )
                 }
             }
-            PhotoSubMode.HDR -> captureRustMultiFrameFusion(
+            PhotoSubMode.HDR -> if (activeExtensionMode == ExtensionMode.HDR) {
+                captureDirectHardwarePhoto()
+            } else captureRustMultiFrameFusion(
                 // 0.0 EV İLK kare (kesin referans) + -1.5 EV İKİNCİ kare (yalnızca patlayan pencere/gökyüzü kurtarma)
                 evSchedule = listOf(0.0f, -1.5f),
                 rustMode = RustComputationalBridge.MODE_DAY_HDR,

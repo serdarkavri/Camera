@@ -310,6 +310,13 @@ object M3eSettingsSheet {
         ) { settings.dynamicRangeProfile = it }
 
         addToggleRow(
+            title = "Samsung ProVisual Extensions (Donanım MFNR)",
+            subtitle = "Ön ve arka kamerada Samsung'un gerçek çok-kareli düşük ışık ve HDR motorunu açar",
+            initial = settings.samsungExtensionsEnabled,
+            requiresRebind = true
+        ) { settings.samsungExtensionsEnabled = it }
+
+        addToggleRow(
             title = "Gölge & Alt Bölge Gürültü Temizliği (Rust)",
             subtitle = "Yüz ve ten rengine hiç dokunmadan koyu kıyafet ve gölgelerdeki kumlanmayı siler",
             initial = settings.shadowDenoiseEnabled

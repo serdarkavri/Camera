@@ -15,10 +15,10 @@ class CameraSettingsStore(context: Context) {
 
     init {
         // Faz 16 kurulduğunda eski üst üste binen bozuk ayarları tek seferlik kusursuz varsayılanlara geçir
-        if (prefs.getInt("settings_schema_version", 0) < 18) {
+        if (prefs.getInt("settings_schema_version", 0) < 21) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 18)
+                .putInt("settings_schema_version", 21)
                 .apply()
         }
     }
@@ -146,20 +146,26 @@ class CameraSettingsStore(context: Context) {
 
     // --- 8. Faz 19 Gölge & Alt Bölge Akıllı Gürültü Temizliği (Sıfır Renk Kayması) ---
     var shadowDenoiseEnabled: Boolean
-        get() = prefs.getBoolean("shadow_denoise_enabled", true)
+        get() = prefs.getBoolean("shadow_denoise_enabled", false)
         set(v) = prefs.edit().putBoolean("shadow_denoise_enabled", v).apply()
 
     // --- 9. Faz 20 Ön Kamera 2-Kare Hızlı MFNR & Gerçek Doğal Ten Tonu ---
     var frontDayMfnrEnabled: Boolean
-        get() = prefs.getBoolean("front_day_mfnr_enabled", true)
+        get() = prefs.getBoolean("front_day_mfnr_enabled", false)
         set(v) = prefs.edit().putBoolean("front_day_mfnr_enabled", v).apply()
+
+
+    // --- 10. Faz 21 Samsung ProVisual Vendor Extensions (Donanım MFNR + Düşük Işık HDR) ---
+    var samsungExtensionsEnabled: Boolean
+        get() = prefs.getBoolean("samsung_extensions_enabled", true)
+        set(v) = prefs.edit().putBoolean("samsung_extensions_enabled", v).apply()
 
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 18)
+            .putInt("settings_schema_version", 21)
             .apply()
     }
 }

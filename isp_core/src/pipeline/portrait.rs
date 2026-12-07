@@ -1185,8 +1185,8 @@ pub fn denoise_shadows_only_in_place(
                 let mut acc_cr = cr_c;
 
                 // Koyu kumaşın dikiş ve logo kenarlarını koruyan sıkı bilateral eşik
-                let inv_2sy2 = 1.0 / (2.0 * 14.5 * 14.5);
-                let inv_2sc2 = 1.0 / (2.0 * 24.0 * 24.0);
+                let inv_2sy2 = 1.0 / (2.0 * 24.0 * 24.0);
+                let inv_2sc2 = 1.0 / (2.0 * 32.0 * 32.0);
 
                 for &(oy, ox, sp_w) in &OFFSETS {
                     let ni = ((y as isize + oy) as usize) * width + ((x as isize + ox) as usize);
