@@ -584,7 +584,12 @@ impl NightSession {
         } else {
             let mut best_score = -1.0f32;
             for (i, f) in self.frames.iter().enumerate() {
-                let ev_pref = 1.0 / (1.0 + f.ev_offset.abs() * 1.2);
+                // Gece modunda (0/3) kısa parlama-koruma kareleri (ev_offset < -0.8) referans seçilmez!
+                let ev_pref = if (mode == 0 || mode == 3) && f.ev_offset < -0.8 {
+                    0.05
+                } else {
+                    1.0 / (1.0 + f.ev_offset.abs() * 1.2)
+                };
                 let score = f.sharpness * (0.45 + 0.55 * f.gyro_stability) * ev_pref;
                 if score > best_score {
                     best_score = score;
@@ -600,7 +605,10 @@ impl NightSession {
             // 2. HDR modu için 1/4 ölçekte pürüzsüz yumuşatılmış parlama maskesi (pencere kenarında tırtıklı piksel SIFIR!)
             let mw = (w / 4).max(16);
             let mh = (h / 4).max(16);
-            let smooth_hi_mask = if mode == 1 {
+            let is_night_mode = mode == 0 || mode == 3;
+            let smooth_hi_mask = if mode == 1 || is_night_mode {
+                let hi_lo = if is_night_mode { 0.74f32 } else { 0.84f32 };
+                let hi_hi = if is_night_mode { 0.95f32 } else { 0.98f32 };
                 let mut raw_hi = vec![0.0f32; mw * mh];
                 raw_hi.par_chunks_mut(mw).enumerate().for_each(|(my, row)| {
                     let sy = (my * 4).min(h - 1);
@@ -609,7 +617,7 @@ impl NightSession {
                         let sx = (mx * 4).min(w - 1);
                         let i = r_off + sx * 3;
                         let vmax = ref_frame.rgb[i].max(ref_frame.rgb[i + 1]).max(ref_frame.rgb[i + 2]) as f32 / 255.0;
-                        row[mx] = smoothstep(0.84, 0.98, vmax);
+                        row[mx] = smoothstep(hi_lo, hi_hi, vmax);
                     }
                 });
                 Some(box_blur_2d(&raw_hi, mw, mh, 3, 2))
@@ -651,7 +659,7 @@ impl NightSession {
                 }
 
                 let emp_gain = Self::estimate_empirical_linear_gain(ref_frame, cur_frame);
-                let is_truly_underexposed = mode == 1 && emp_gain > 1.30;
+                let is_truly_underexposed = (mode == 1 || is_night_mode) && (emp_gain > 1.35 || cur_frame.ev_offset < -0.8);
                 let (gdx, gdy) = Self::estimate_global_shift(ref_frame, cur_frame);
                 let (t_cols, t_rows, tile_shifts) = Self::estimate_tile_grid(
                     ref_frame,
@@ -830,21 +838,31 @@ impl NightSession {
             });
             let smooth_luma = box_blur_2d(&base_luma, bw, bh, 5, 2);
 
-            // FAZ 25: 12MP TEMPLATE_PREVIEW 3DNR akışı zaten vizördeki gerçek canlı HDR tonunu ve
-            // derin siyahları taşır -> siyah kazağı grileştiren +0.48 shadow_lift KALDIRILDI!
+            // FAZ 31: Google Night Sight / Apple Night Mode Adaptif Karanlık Ölçümü:
+            // Sahne medyan parlaklığını (`p50_lin`) ölçer; zifiri karanlık odada gölgeleri
+            // 1.0x .. 5.6x (Arka Gece) / 4.2x (Selfie Gece) aydınlatırken parlak kapı/lambaları korur!
+            let mut sorted_luma = base_luma.clone();
+            sorted_luma.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p50_lin = if sorted_luma.is_empty() {
+                0.05
+            } else {
+                sorted_luma[sorted_luma.len() / 2]
+            };
+            let scene_darkness = ((0.085 - p50_lin) / 0.085).clamp(0.0, 1.0);
+
             let is_clean_yuv_burst = self.frames.len() >= 5;
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
                 match mode {
-                    0 => (0.24f32, 0.74f32, 0.000f32, 0.0025f32, 0.12f32), // 8-Kare Arka Gece: temiz doğal gölge, gri pus yok
-                    3 => (0.10f32, 0.80f32, 0.000f32, 0.0030f32, 0.10f32), // 8-Kare Selfie Gece: vizörle uyumlu derin siyah + net yüz
-                    4 => (0.00f32, 0.88f32, 0.000f32, 0.0030f32, 0.08f32), // 6-Kare Vizör 3DNR: %100 1:1 vizör pozlama & siyah derinliği!
-                    _ => (0.06f32, 0.82f32, 0.000f32, 0.0030f32, 0.12f32), // 6-Kare Telefoto: doğal net kontrast
+                    0 => (0.35 + 4.45 * scene_darkness, 0.66f32, 0.000f32, 0.0003f32, 0.16f32), // Night Sight Arka (1.35x .. 5.8x)
+                    3 => (0.25 + 3.10 * scene_darkness, 0.70f32, 0.000f32, 0.0004f32, 0.14f32), // Night Sight Selfie (1.25x .. 4.35x)
+                    4 => (0.00f32, 0.88f32, 0.000f32, 0.0030f32, 0.08f32),
+                    _ => (0.06f32, 0.82f32, 0.000f32, 0.0030f32, 0.12f32),
                 }
             } else {
                 match mode {
-                    0 => (0.20f32, 0.72f32, 0.003f32, 0.010f32, 0.15f32),
+                    0 => (0.35 + 4.10 * scene_darkness, 0.66f32, 0.001f32, 0.0008f32, 0.16f32),
                     1 => (0.08f32, 0.70f32, 0.003f32, 0.010f32, 0.12f32),
-                    3 => (0.12f32, 0.76f32, 0.002f32, 0.010f32, 0.14f32),
+                    3 => (0.25 + 2.80 * scene_darkness, 0.70f32, 0.001f32, 0.0010f32, 0.14f32),
                     4 => (0.06f32, 0.78f32, 0.002f32, 0.010f32, 0.14f32),
                     _ => (0.06f32, 0.74f32, 0.004f32, 0.012f32, 0.16f32),
                 }
@@ -909,13 +927,16 @@ impl NightSession {
                             }
                         }
 
-                        let sky_gate = if is_clean_yuv_burst {
+                        let sky_gate = if is_night_mode {
+                            smoothstep(sky_floor, sky_floor * 4.0 + 0.0016, y_val)
+                        } else if is_clean_yuv_burst {
                             smoothstep(sky_floor, sky_floor * 6.0 + 0.004, y_val)
                         } else {
                             smoothstep(sky_floor, sky_floor * 3.5 + 0.012, y_val)
                         };
-                        let local_dark = 1.0 - smoothstep(0.015, if is_clean_yuv_burst { 0.26 } else { 0.18 }, local_y);
-                        let shadow_boost = 1.0 + shadow_lift * local_dark * sky_gate;
+                        let local_dark = 1.0 - smoothstep(0.015, if is_night_mode { 0.30 } else if is_clean_yuv_burst { 0.26 } else { 0.18 }, local_y);
+                        let spatial_w = if is_night_mode { 0.32 + 0.68 * local_dark } else { local_dark };
+                        let shadow_boost = 1.0 + shadow_lift * spatial_w * sky_gate;
                         let y_adj = y_val * shadow_boost;
 
                         let toe_y = if toe_strength > 1e-5 && y_adj < 0.04 {
@@ -1084,7 +1105,9 @@ impl NightSession {
         // FAZ 27: Çok-kare füzyon sonrası %100 luma-korumalı Chroma temizliği + Pro Mikro-Detay
         // (Yaprak/tuğla/yazı dokularını suluboya yapan uzamsal luma bulanıklaştırma KALDIRILDI!)
         super::portrait::clean_chroma_only_in_place(out_rgba, w, h);
-        super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 3 || mode == 4);
+        if mode != 0 && mode != 3 {
+            super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 3 || mode == 4);
+        }
 
         true
     }

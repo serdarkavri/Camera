@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz30"
+        private const val TAG = "M3eHardwareFaz31"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1611,7 +1611,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
-            photoSubMode == PhotoSubMode.NIGHT -> if (settings.trueYuvBurstMfnr) "Gece • 8-Kare YUV Burst MFNR" else "Gece • ProVisual + Rust"
+            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Night Sight HDR+"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
             selectedZoom >= 2.5f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Pro Detay"
@@ -1822,13 +1822,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         when (photoSubMode) {
             PhotoSubMode.NIGHT -> {
-                if (settings.trueYuvBurstMfnr && RustComputationalBridge.isNativeReady) {
-                    // FAZ 23: 8-Kare Sıkıştırmasız YUV Camera2 Burst MFNR (~270ms) -> %65 optik gürültü düşüşü!
+                if (RustComputationalBridge.isNativeReady) {
+                    // FAZ 31: Google Night Sight / Apple Night Mode 8-Kare Uzun Pozlamalı YUV Burst + HDR+ Ton Haritalama!
                     captureTrueYuvBurstMfnr(
                         frameCount = 8,
                         rustMode = if (isFront) RustComputationalBridge.MODE_SELFIE_NIGHT else RustComputationalBridge.MODE_NIGHT_HDR,
                         prefix = if (isFront) "S25U_SELFIE_NIGHT8" else "S25U_NIGHT8",
-                        uiTitle = if (isFront) "8-Kare Selfie Gece" else "8-Kare Gece YUV",
+                        uiTitle = if (isFront) "Night Sight Selfie" else "Night Sight 8-Kare",
                         useSelfieLight = useIllum
                     )
                 } else if (activeExtensionMode == ExtensionMode.NIGHT) {
