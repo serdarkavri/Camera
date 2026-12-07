@@ -100,7 +100,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz18"
+        private const val TAG = "M3eHardwareFaz19"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -837,7 +837,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 val chars = cm.getCameraCharacteristics(id)
                 if (chars.get(CameraCharacteristics.LENS_FACING) != targetFacing) continue
                 val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: continue
-                // Loş iç mekanda sensörün düşük ISO için enstantaneyi uzatabilmesi adına adaptif alt sınır (10..60 veya 15..60)
+                // Ön kamerada iç mekan ISO'sunu düşürmek için en esnek alt FPS sınırını (ör. 7..30 / 10..30) tercih et
+                if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                    ranges.filter { it.upper == 30 && it.lower <= 15 }.minByOrNull { it.lower }?.let { return it }
+                }
+                // Loş iç mekanda sensörün düşük ISO için enstantaneyi uzatabilmesi adına adaptif alt sınır
                 ranges.firstOrNull { it.lower in 10..24 && it.upper >= 60 }?.let { return it }
                 ranges.firstOrNull { it.lower in 10..24 && it.upper == 30 }?.let { return it }
                 ranges.firstOrNull { it.lower == 30 && it.upper >= 60 }?.let { return it }
@@ -1361,11 +1365,23 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
                     )
                 } else {
-                    // FAZ 17: Ön kamerada (12MP küçük sensör) EDGE/NR HIGH_QUALITY zorlaması pürüzlü aşırı
-                    // keskinleştirme + yamalı cilt oluşturduğu için Samsung ProVisual doğal ön kamera akışı korunur!
+                    // FAZ 19: Ön kamerada EDGE_MODE zorlamadan (sıfır pürüzlü keskinleştirme) donanım
+                    // NOISE_REDUCTION + HOT_PIXEL + ABERRATION HIGH_QUALITY açılır -> gölge gürültüsü düşer!
                     capExt.setCaptureRequestOption(
                         CaptureRequest.CONTROL_AWB_MODE,
                         CaptureRequest.CONTROL_AWB_MODE_AUTO
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.NOISE_REDUCTION_MODE,
+                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.HOT_PIXEL_MODE,
+                        CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
                     )
                 }
 
@@ -1856,6 +1872,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 bmp.copyPixelsToBuffer(directBuf)
                                 directBuf.rewind()
                                 RustComputationalBridge.enhanceFrontSkinNaturalInPlace(directBuf, w, h)
+                                if (settings.shadowDenoiseEnabled) {
+                                    directBuf.rewind()
+                                    RustComputationalBridge.denoiseShadowsOnlyInPlace(directBuf, w, h, 0.90f)
+                                }
                                 directBuf.rewind()
                                 bmp.copyPixelsFromBuffer(directBuf)
                                 val baos = ByteArrayOutputStream()
@@ -1960,6 +1980,69 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     }
 
                     override fun onError(exception: ImageCaptureException) {
+                        isCapturingPhoto = false
+                        shutterRing.stopAndHide()
+                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    }
+                }
+            )
+            return
+        }
+
+        // FAZ 19: %100 Yüz & Renk Korumalı Gölge / Alt Bölge Gürültü Temizliği (Sıfır Renk Kayması)
+        if (resolutionTier == ResolutionTier.MP_12 &&
+            settings.shadowDenoiseEnabled &&
+            RustComputationalBridge.isNativeReady
+        ) {
+            isCapturingPhoto = true
+            shutterOuter.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+            shutterRing.startProcessingSpin()
+            val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+            statusText.text = "Gölge Gürültüsü Temizleniyor..."
+
+            cap.takePicture(
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        deactivateSelfieIllumination()
+                        val bmp = decodeOrientedBitmap(image)
+                        processingExecutor.execute {
+                            try {
+                                val w = bmp.width
+                                val h = bmp.height
+                                val directBuf = ByteBuffer.allocateDirect(w * h * 4)
+                                bmp.copyPixelsToBuffer(directBuf)
+                                directBuf.rewind()
+                                // Ön kamerada biraz daha güçlü (0.90), arka kamerada dengeli (0.72) gölge temizliği
+                                RustComputationalBridge.denoiseShadowsOnlyInPlace(
+                                    directBuf,
+                                    w,
+                                    h,
+                                    if (isFront) 0.90f else 0.72f
+                                )
+                                directBuf.rewind()
+                                bmp.copyPixelsFromBuffer(directBuf)
+                                val baos = ByteArrayOutputStream()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 98), baos)
+                                bmp.recycle()
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                val prefix = if (isFront) "S25U_FRONT" else "S25U_PHOTO"
+                                saveJpegBytesToGallery(baos.toByteArray(), "${prefix}_$ts.jpg", "12MP Temiz Gölge")
+                            } catch (t: Throwable) {
+                                bmp.recycle()
+                                Log.e(TAG, "Gölge gürültü temizleme hatası", t)
+                                runOnUiThread {
+                                    isCapturingPhoto = false
+                                    shutterRing.stopAndHide()
+                                    shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                                    statusText.text = "Gölge işleme hatası"
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        deactivateSelfieIllumination()
                         isCapturingPhoto = false
                         shutterRing.stopAndHide()
                         shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()

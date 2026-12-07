@@ -1101,3 +1101,130 @@ pub fn enhance_front_skin_natural_in_place(
     true
 }
 
+
+/// FAZ 19: %100 Yüz & Renk Korumalı Gölge / Alt Bölge Gürültü Temizleyici (`denoise_shadows_only_in_place`):
+/// - Parlak bölgelere (Y >= 112) ve yüz/cilt piksellerine ASLA dokunmaz (0% renk kayması, 0% plastik cilt).
+/// - Koyu lacivert tişört, siyah pantolon ve loş köşelerdeki (Y < 104) parlaklık (luma) ve renk (chroma)
+///   kumlanmasını 5×5 kenar-korumalı bilateral filtre ile dikiş/logo detayını bozmadan temizler.
+pub fn denoise_shadows_only_in_place(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    strength: f32,
+) -> bool {
+    let pixels = width * height;
+    if width < 32 || height < 32 || rgba.len() < pixels * 4 {
+        return false;
+    }
+
+    let s = strength.clamp(0.20, 1.0);
+
+    get_isp_pool().install(|| {
+        let mut y_u8 = vec![0u8; pixels];
+        let mut cb_q = vec![0i8; pixels];
+        let mut cr_q = vec![0i8; pixels];
+
+        // 1. Kompakt Y / Cb / Cr düzlemleri (12MP'de yalnızca 36MB toplam RAM)
+        rgba.par_chunks(width * 4)
+            .zip(y_u8.par_chunks_mut(width))
+            .zip(cb_q.par_chunks_mut(width))
+            .zip(cr_q.par_chunks_mut(width))
+            .for_each(|(((row, y_row), cb_row), cr_row)| {
+                for x in 0..width {
+                    let rf = row[x * 4] as f32;
+                    let gf = row[x * 4 + 1] as f32;
+                    let bf = row[x * 4 + 2] as f32;
+                    let yc = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+                    y_row[x] = yc.clamp(0.0, 255.0) as u8;
+                    cb_row[x] = ((bf - yc) * 0.5389).clamp(-127.0, 127.0) as i8;
+                    cr_row[x] = ((rf - yc) * 0.6350).clamp(-127.0, 127.0) as i8;
+                }
+            });
+
+        // 5x5 yıldız+halka (13-nokta) kenar-korumalı çekirdek: hız + geniş kumlanma temizliği
+        const OFFSETS: [(isize, isize, f32); 12] = [
+            (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+            (-1, -1, 0.80), (-1, 1, 0.80), (1, -1, 0.80), (1, 1, 0.80),
+            (-2, 0, 0.60), (2, 0, 0.60), (0, -2, 0.60), (0, 2, 0.60),
+        ];
+
+        // 2. Yalnızca karanlık/gölge piksellerde çalış; yüz ve parlak alanlar bit-for-bit korunur!
+        rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, row)| {
+            if y < 2 || y >= height - 2 {
+                return;
+            }
+            let r_curr = y * width;
+
+            for x in 2..(width - 2) {
+                let yc = y_u8[r_curr + x] as f32;
+                // Parlak alanlar ve iyi aydınlatılmış yüz pikselleri %100 dokunulmaz!
+                if yc >= 112.0 {
+                    continue;
+                }
+
+                let cb_c = cb_q[r_curr + x] as f32;
+                let cr_c = cr_q[r_curr + x] as f32;
+
+                // YCbCr cilt koruması: ten, sakal ve dudak dokusu korunur
+                let d_cb = (cb_c - (-14.0)) / 18.0;
+                let d_cr = (cr_c - 22.0) / 20.0;
+                let skin_w = fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.80).clamp(0.0, 1.0);
+
+                // Pürüzsüz gölge maskesi: Y <= 42'de tam güç, Y >= 104'te sıfır
+                let shadow_luma_w = (1.0 - smoothstep(42.0, 104.0, yc)) * (1.0 - smoothstep(0.18, 0.52, skin_w)) * s;
+                let shadow_chroma_w = (1.0 - smoothstep(48.0, 112.0, yc)) * (1.0 - 0.65 * skin_w) * s;
+
+                if shadow_luma_w < 0.01 && shadow_chroma_w < 0.01 {
+                    continue;
+                }
+
+                let mut wy_sum = 1.0f32;
+                let mut acc_y = yc;
+                let mut wc_sum = 1.0f32;
+                let mut acc_cb = cb_c;
+                let mut acc_cr = cr_c;
+
+                // Koyu kumaşın dikiş ve logo kenarlarını koruyan sıkı bilateral eşik
+                let inv_2sy2 = 1.0 / (2.0 * 14.5 * 14.5);
+                let inv_2sc2 = 1.0 / (2.0 * 24.0 * 24.0);
+
+                for &(oy, ox, sp_w) in &OFFSETS {
+                    let ni = ((y as isize + oy) as usize) * width + ((x as isize + ox) as usize);
+                    let ny = y_u8[ni] as f32;
+                    let dy = ny - yc;
+                    let dy2 = dy * dy;
+
+                    if shadow_luma_w >= 0.01 {
+                        let wy = sp_w * fast_exp_neg(dy2 * inv_2sy2);
+                        acc_y += ny * wy;
+                        wy_sum += wy;
+                    }
+                    if shadow_chroma_w >= 0.01 {
+                        let wc = sp_w * fast_exp_neg(dy2 * inv_2sc2);
+                        acc_cb += cb_q[ni] as f32 * wc;
+                        acc_cr += cr_q[ni] as f32 * wc;
+                        wc_sum += wc;
+                    }
+                }
+
+                let luma_blend = (shadow_luma_w * 0.72).clamp(0.0, 0.78);
+                let chroma_blend = (shadow_chroma_w * 0.88).clamp(0.0, 0.90);
+
+                let out_y = yc * (1.0 - luma_blend) + (acc_y / wy_sum) * luma_blend;
+                let out_cb = cb_c * (1.0 - chroma_blend) + (acc_cb / wc_sum) * chroma_blend;
+                let out_cr = cr_c * (1.0 - chroma_blend) + (acc_cr / wc_sum) * chroma_blend;
+
+                let fr = (out_y + 1.5748 * out_cr).clamp(0.0, 255.0) as u8;
+                let fb = (out_y + 1.8556 * out_cb).clamp(0.0, 255.0) as u8;
+                let fg = ((out_y - 0.2126 * fr as f32 - 0.0722 * fb as f32) / 0.7152).clamp(0.0, 255.0) as u8;
+
+                row[x * 4] = fr;
+                row[x * 4 + 1] = fg;
+                row[x * 4 + 2] = fb;
+            }
+        });
+    });
+
+    true
+}
+

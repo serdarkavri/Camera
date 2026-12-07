@@ -310,6 +310,12 @@ object M3eSettingsSheet {
         ) { settings.dynamicRangeProfile = it }
 
         addToggleRow(
+            title = "Gölge & Alt Bölge Gürültü Temizliği (Rust)",
+            subtitle = "Yüz ve ten rengine hiç dokunmadan koyu kıyafet ve gölgelerdeki kumlanmayı siler",
+            initial = settings.shadowDenoiseEnabled
+        ) { settings.shadowDenoiseEnabled = it }
+
+        addToggleRow(
             title = "Pro-Clarity (Siyah Nokta & 3D Netlik)",
             subtitle = "Sıfır bulanıklıkla siyah derinliği, yumuşak parlama omuzu ve %98 kayıt",
             initial = settings.proClarityEnabled

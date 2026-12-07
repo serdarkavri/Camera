@@ -143,6 +143,12 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("front_video_hdr10", false) // Varsayılan KAPALI: ön kamerada soluk yeşilimsi HLG yerine zengin doğal SDR!
         set(v) = prefs.edit().putBoolean("front_video_hdr10", v).apply()
 
+
+    // --- 8. Faz 19 Gölge & Alt Bölge Akıllı Gürültü Temizliği (Sıfır Renk Kayması) ---
+    var shadowDenoiseEnabled: Boolean
+        get() = prefs.getBoolean("shadow_denoise_enabled", true)
+        set(v) = prefs.edit().putBoolean("shadow_denoise_enabled", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {

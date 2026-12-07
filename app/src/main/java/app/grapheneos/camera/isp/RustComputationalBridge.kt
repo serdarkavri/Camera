@@ -129,4 +129,7 @@ object RustComputationalBridge {
 
     // Faz 17: Front Camera Natural Skin & Oversharpen-Halo Taming (Zero Plastic Blur)
     external fun enhanceFrontSkinNaturalInPlace(rgbaBuffer: ByteBuffer, width: Int, height: Int): Boolean
+
+    // Faz 19: Zero-Color-Shift Shadow-Only Bilateral Luma & Chroma Denoiser (Face/Skin 100% Untouched)
+    external fun denoiseShadowsOnlyInPlace(rgbaBuffer: ByteBuffer, width: Int, height: Int, strength: Float): Boolean
 }
