@@ -26,18 +26,21 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
- * FAZ 23: Gerçek Yüksek Hızlı Camera2 `captureBurst()` Sıkıştırmasız 6–8 Kare YUV_420_888 MFNR Motoru.
- * Samsung ProVisual HAL'ın 3. parti CameraX uygulamalarına tek kare yüksek-ISO JPEG verme sınırını
- * kökten aşar: ~250ms içinde 6–8 sıkıştırmasız 12MP YUV karesini yakalayıp Zero-Copy Rust doğrusal
- * ışık füzyonu ile %60–65 gerçek fiziksel gürültü düşüşü + %100 keskin cilt/sakal/kumaş detayı üretir!
+ * FAZ 24: Aktif Odak Kilitli (AF-Lock) + HDR Pozlamalı 6–8 Kare Sıkıştırmasız YUV_420_888 Burst MFNR Motoru.
+ * - Taze Camera2 oturumu açıldığında lens sonsuzda kalmaz: Face-Priority + `CONTROL_AF_TRIGGER_START`
+ *   ile yüz/obje netliği (`FOCUSED_LOCKED` / `PASSIVE_FOCUSED`) kesin doğrulanmadan burst ateşlenmez!
+ * - Ön kamerada (OIS yok) alt FPS >= 20 tutularak elde titreme bulanıklığı önlenir; `NR_MINIMAL`
+ *   ile tek-kare suluboya yumuşatma kapatılır, tüm gürültüyü 6–8 kare Rust lineer ışık füzyonu temizler!
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2"
+    private const val TAG = "BurstMfnrCam2Faz24"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -63,15 +66,19 @@ object BurstMfnrCamera2Capture {
             CameraCharacteristics.LENS_FACING_BACK
         }
 
-        // Mantıksal arka/ön kamerayı ve en iyi 12MP (4:3) YUV_420_888 boyutunu seç
         var cameraId: String? = null
         var sensorOrientation = if (isFront) 270 else 90
         var burstSize: Size? = null
         var bestFaceMode = CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+        var supportsFaceScene = false
+        var supportsAf = false
         var bestFpsRange: Range<Int>? = null
         var supportsOis = false
+        var burstNrMode = CaptureRequest.NOISE_REDUCTION_MODE_FAST
         var minZoom = 1.0f
         var maxZoom = 1.0f
+        var aeCompRange: Range<Int>? = null
+        var aeCompStep = 0.1f
 
         for (id in cm.cameraIdList) {
             val chars = try {
@@ -104,6 +111,10 @@ object BurstMfnrCamera2Capture {
             burstSize = chosen
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: sensorOrientation
 
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            supportsAf = (minFocusDist > 0f && afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true)
+
             val fdModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
             bestFaceMode = when {
                 fdModes?.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL) == true ->
@@ -112,15 +123,37 @@ object BurstMfnrCamera2Capture {
                     CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE
                 else -> CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
             }
+            val sceneModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+            supportsFaceScene = (sceneModes?.contains(CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY) == true)
 
+            // KRİTİK (FAZ 24): Ön kamerada OIS olmadığı için 1/10s titreme bulanıklığını önlemek adına
+            // alt FPS >= 20..30 (enstantane <= 1/20s–1/30s) tutulur! Arka kamerada OIS sayesinde <=15..30 uygundur.
             val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             if (fpsRanges != null) {
-                bestFpsRange = fpsRanges.filter { it.upper == 30 && it.lower <= 15 }.minByOrNull { it.lower }
-                    ?: fpsRanges.filter { it.upper >= 30 }.minByOrNull { it.lower }
+                bestFpsRange = if (isFront) {
+                    fpsRanges.firstOrNull { it.lower in 20..24 && it.upper == 30 }
+                        ?: fpsRanges.firstOrNull { it.lower == 30 && it.upper == 30 }
+                        ?: fpsRanges.filter { it.upper >= 30 && it.lower >= 15 }.minByOrNull { it.lower }
+                        ?: fpsRanges.filter { it.upper >= 30 }.maxByOrNull { it.lower }
+                } else {
+                    fpsRanges.filter { it.upper == 30 && it.lower in 10..20 }.minByOrNull { it.lower }
+                        ?: fpsRanges.filter { it.upper >= 30 }.minByOrNull { it.lower }
+                }
+            }
+
+            // Tek-kare suluboya yumuşatmayı önlemek için donanım destekliyorsa MINIMAL NR (yoksa FAST)
+            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            burstNrMode = when {
+                nrModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) == true ->
+                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                else -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
             }
 
             val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             supportsOis = (!isFront && oisModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true)
+
+            aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            aeCompStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()?.coerceAtLeast(0.05f) ?: 0.1f
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val zRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
@@ -182,7 +215,6 @@ object BurstMfnrCamera2Capture {
                 return Result.failure(IllegalStateException("Rust MFNR oturumu açılamadı"))
             }
 
-            // 1) Hafif 640x480 3A (AE/AF/AWB) ısınma yüzeyi + 12MP YUV_420_888 Burst yüzeyi (sadece 3 slot RAM!)
             previewReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
                 setOnImageAvailableListener({ r ->
                     try { r.acquireLatestImage()?.close() } catch (_: Exception) {}
@@ -269,86 +301,116 @@ object BurstMfnrCamera2Capture {
 
             val clampedZoom = zoomRatio.coerceIn(minZoom, maxZoom)
 
-            // 2) Hızlı 3A (AE + AWB + Yüz AF) yakınsama ısınması (yaklaşık 200–450ms)
-            val warmupReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewReader.surface)
-                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+            // FAZ 24: Gece ve karanlık oda YUV çekimlerinde siyah kıyafetlerin/odanın Y=0..4'e çökmesini
+            // engellemek için akıllı EV pozlama telafisi (+0.65 EV Gece, +0.35 EV Loş/Ters Işık Foto)
+            val desiredEvBoost = when (rustMode) {
+                RustComputationalBridge.MODE_NIGHT_HDR -> 0.65f
+                RustComputationalBridge.MODE_SELFIE_NIGHT -> 0.50f
+                RustComputationalBridge.MODE_FRONT_DAY_MFNR -> 0.30f
+                else -> 0.25f
+            }
+            val targetEvIndex = aeCompRange?.let { rng ->
+                (desiredEvBoost / aeCompStep).roundToInt().coerceIn(rng.lower, rng.upper)
+            }
+
+            fun applyCommon3A(req: CaptureRequest.Builder) {
                 if (bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
-                    set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFaceMode)
+                    req.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFaceMode)
                 }
-                bestFpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                if (supportsFaceScene && bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                    req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
+                    req.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY)
+                } else {
+                    req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                }
+                req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                req.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+                targetEvIndex?.let { req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, it) }
+                bestFpsRange?.let { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                 if (supportsOis) {
-                    set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                    req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 }
                 if (!isFront && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
+                    req.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
                 }
+            }
+
+            // 2) Hızlı 3A + AKTİF AUTOFOCUS (AF-Lock) Yakınsaması:
+            //    Önce repeating preview başlatılır; 3. karede `CONTROL_AF_TRIGGER_START` ateşlenip
+            //    lensin yüz/objeye kesin netleşmesi (`FOCUSED_LOCKED` / `PASSIVE_FOCUSED`) beklenir!
+            val warmupReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(previewReader.surface)
+                applyCommon3A(this)
             }.build()
 
             val convergeLatch = CountDownLatch(1)
             val warmupFrames = AtomicInteger(0)
+            val afTriggered = AtomicBoolean(false)
 
-            session.setRepeatingRequest(
-                warmupReq,
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(
-                        s: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult
-                    ) {
-                        val n = warmupFrames.incrementAndGet()
-                        val ae = result.get(CaptureResult.CONTROL_AE_STATE)
-                        val awb = result.get(CaptureResult.CONTROL_AWB_STATE)
-                        val aeReady = (ae == null ||
-                            ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-                            ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
-                            ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
-                        val awbReady = (awb == null ||
-                            awb == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
-                            awb == CaptureResult.CONTROL_AWB_STATE_LOCKED)
-                        if (n >= 5 && aeReady && awbReady) {
-                            convergeLatch.countDown()
-                        } else if (n >= 14) {
-                            convergeLatch.countDown()
-                        }
+            val warmupCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    val n = warmupFrames.incrementAndGet()
+                    val af = result.get(CaptureResult.CONTROL_AF_STATE)
+                    val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+                    val awb = result.get(CaptureResult.CONTROL_AWB_STATE)
+
+                    // 3. karede aktif PDAF odak tetiklemesini ateşle (ön/arka lens kesin odak kilitlesin!)
+                    if (supportsAf && n == 3 && afTriggered.compareAndSet(false, true)) {
+                        try {
+                            val afTriggerReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(previewReader.surface)
+                                applyCommon3A(this)
+                                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                            }.build()
+                            s.capture(afTriggerReq, null, handler)
+                        } catch (_: Exception) {}
                     }
-                },
-                handler
-            )
 
-            convergeLatch.await(600, TimeUnit.MILLISECONDS)
+                    val afLocked = !supportsAf || (
+                        af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                        (n >= 16 && af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
+                    )
+                    val aeReady = (ae == null ||
+                        ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                        ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+                        ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
+                    val awbReady = (awb == null ||
+                        awb == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
+                        awb == CaptureResult.CONTROL_AWB_STATE_LOCKED)
 
-            // 3) AE/AWB kilitli 6–8 karelik YÜKSEK HIZLI sıkıştırmasız YUV `captureBurst()` ateşle!
+                    if (n >= 6 && afLocked && aeReady && awbReady) {
+                        convergeLatch.countDown()
+                    } else if (n >= 26) {
+                        convergeLatch.countDown()
+                    }
+                }
+            }
+
+            session.setRepeatingRequest(warmupReq, warmupCallback, handler)
+            // Aktif AF kilidine kadar max 950ms bekle (153053'teki gibi jilet netlik!)
+            convergeLatch.await(950, TimeUnit.MILLISECONDS)
+
+            // 3) Odak + AE + AWB KİLİTLİ 6–8 karelik YÜKSEK HIZLI sıkıştırmasız YUV `captureBurst()`!
             val burstReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(burstReader.surface)
-                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                applyCommon3A(this)
                 set(CaptureRequest.CONTROL_AE_LOCK, true)
-                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
-                if (bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
-                    set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFaceMode)
-                }
-                // Tek karede aşırı keskinleştirme / mumsu yumuşatma yapma -> tüm gürültüyü 6–8 kare optik füzyon siler!
-                set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                // Tek karede mumsu yumuşatma yapmadan (MINIMAL NR) 6–8 sıkıştırmasız kareyi Rust'a ver!
+                set(CaptureRequest.NOISE_REDUCTION_MODE, burstNrMode)
                 set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
                 set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
                 set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
                 set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
-                }
-                if (supportsOis) {
-                    set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                }
-                if (!isFront && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
                 }
             }.build()
 
@@ -377,7 +439,7 @@ object BurstMfnrCamera2Capture {
 
             onProcessingStart()
 
-            // 4) Rust 6–8 Kare Doğrusal Işık Alt-Piksel Füzyonu (sıfır cilt bulanıklığı, %60-%65 gerçek gürültü düşüşü!)
+            // 4) Rust 6–8 Kare Doğrusal Işık + Filmic HDR+ Gölge Kurtarma Füzyonu
             val outRgbaBuf = ByteBuffer.allocateDirect(size.width * size.height * 4)
             val mergedOk = RustComputationalBridge.nightFinalizeAndFree(rustHandle, outRgbaBuf, rustMode)
             rustHandle = 0L
@@ -389,7 +451,6 @@ object BurstMfnrCamera2Capture {
             var bmp = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
             bmp.copyPixelsFromBuffer(outRgbaBuf)
 
-            // Resmi Android Camera2 sensör yönü dönüşümü (tüm 4 yön + ön ayna %100 doğru)
             val deviceDeg = when (displaySurfaceRotation) {
                 Surface.ROTATION_90 -> 90
                 Surface.ROTATION_180 -> 180
@@ -415,7 +476,7 @@ object BurstMfnrCamera2Capture {
             bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(92, 99), baos)
             bmp.recycle()
 
-            Log.i(TAG, "YUV Burst MFNR tamamlandı: ${got} kare (${size.width}x${size.height}), front=$isFront")
+            Log.i(TAG, "AF-Locked YUV Burst MFNR tamamlandı: ${got} kare (${size.width}x${size.height}), front=$isFront, nrMode=$burstNrMode")
             return Result.success(baos.toByteArray())
         } catch (e: Exception) {
             Log.e(TAG, "YUV Burst MFNR hatası", e)

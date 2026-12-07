@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz23"
+        private const val TAG = "M3eHardwareFaz24"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1992,17 +1992,24 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         // FAZ 23 KÖKTEN ÇÖZÜM: Ön ve Arka 1× Fotoğrafta loş oda veya ters ışık (mavi kapı/tavan ampulü)
         // algılandığında 6-Kare Sıkıştırmasız YUV Camera2 Burst MFNR (~200ms) -> %60 gerçek fiziksel
         // gürültü düşüşü + sıfır cilt bulanıklığı! (Aydınlık gündüzde anında 1-kare Saf HAL çalışır!)
+        val isFrontLens = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+        // Arka büyük 1/1.3" sensör normal iç mekanda zaten keskindir -> yalnız gerçek karanlıkta (<58) YUV Burst aç;
+        // Ön küçük sensörde loş oda (<92) veya ters ışıkta (mavi kapı/ampul) AF-Kilitli 6-Kare YUV Burst aç!
+        val shouldRunBurst = if (isFrontLens) {
+            (isLowLightScene || isBacklitHdrScene)
+        } else {
+            (liveSceneLuma < 58f)
+        }
         if (resolutionTier == ResolutionTier.MP_12 &&
             settings.trueYuvBurstMfnr &&
             RustComputationalBridge.isNativeReady &&
-            (isLowLightScene || isBacklitHdrScene)
+            shouldRunBurst
         ) {
-            val isFront = (lensFacing == CameraSelector.LENS_FACING_FRONT)
             captureTrueYuvBurstMfnr(
                 frameCount = 6,
-                rustMode = RustComputationalBridge.MODE_FRONT_DAY_MFNR,
-                prefix = if (isFront) "S25U_FRONT_YUV6" else "S25U_YUV6",
-                uiTitle = if (isFront) "Ön 6-Kare YUV MFNR" else "6-Kare YUV MFNR",
+                rustMode = if (isFrontLens) RustComputationalBridge.MODE_FRONT_DAY_MFNR else RustComputationalBridge.MODE_NIGHT_HDR,
+                prefix = if (isFrontLens) "S25U_FRONT_YUV6" else "S25U_YUV6",
+                uiTitle = if (isFrontLens) "Ön 6-Kare AF+YUV" else "6-Kare YUV HDR",
                 useSelfieLight = false
             )
             return

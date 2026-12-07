@@ -830,13 +830,24 @@ impl NightSession {
             });
             let smooth_luma = box_blur_2d(&base_luma, bw, bh, 5, 2);
 
-            // Doğal, temiz, piksellenmesiz parametreler
-            let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = match mode {
-                0 => (0.15f32, 0.72f32, 0.003f32, 0.012f32, 0.15f32), // 8-Kare Gece: temiz doğal doku + derin siyah
-                1 => (0.08f32, 0.70f32, 0.003f32, 0.010f32, 0.12f32), // HDR+: 1:1 doğal yüz + patlamasız pencere
-                3 => (0.08f32, 0.76f32, 0.002f32, 0.010f32, 0.14f32), // 8-Kare Selfie Gece: keskin gözenek & sakal
-                4 => (0.02f32, 0.80f32, 0.002f32, 0.010f32, 0.14f32), // 6-Kare Burst MFNR: 1:1 gerçek renk & sıfır gren
-                _ => (0.04f32, 0.74f32, 0.004f32, 0.012f32, 0.16f32), // 6-Kare Telefoto: cam gibi net kontrast
+            // FAZ 24: 5+ sıkıştırmasız YUV Burst karesi birleştirildiğinde (yüksek SNR), Samsung'un ham YUV
+            // akışında eksik olan ProVisual HDR gölge ton haritalamasını pürüzsüz filmic eğriyle tamamla!
+            let is_clean_yuv_burst = self.frames.len() >= 5;
+            let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
+                match mode {
+                    0 => (0.95f32, 0.68f32, 0.000f32, 0.0012f32, 0.22f32), // 8-Kare Gece YUV: karanlık kıvrımlar canlı, sıfır gürültü
+                    3 => (0.62f32, 0.72f32, 0.000f32, 0.0015f32, 0.20f32), // 8-Kare Selfie Gece YUV: temiz yüz + açık kazak gölgesi
+                    4 => (0.48f32, 0.74f32, 0.000f32, 0.0015f32, 0.20f32), // 6-Kare Loş/Ters Işık YUV: doğal HDR gölge + keskin sakal
+                    _ => (0.45f32, 0.72f32, 0.000f32, 0.0015f32, 0.22f32), // 6-Kare Telefoto YUV: temiz net kontrast
+                }
+            } else {
+                match mode {
+                    0 => (0.20f32, 0.72f32, 0.003f32, 0.010f32, 0.15f32),
+                    1 => (0.08f32, 0.70f32, 0.003f32, 0.010f32, 0.12f32),
+                    3 => (0.12f32, 0.76f32, 0.002f32, 0.010f32, 0.14f32),
+                    4 => (0.06f32, 0.78f32, 0.002f32, 0.010f32, 0.14f32),
+                    _ => (0.06f32, 0.74f32, 0.004f32, 0.012f32, 0.16f32),
+                }
             };
             let headroom = 0.996 - shoulder_start;
 
@@ -898,11 +909,16 @@ impl NightSession {
                             }
                         }
 
-                        let sky_gate = smoothstep(sky_floor, sky_floor * 3.5 + 0.012, y_val);
-                        let shadow_boost = 1.0 + shadow_lift * (1.0 - smoothstep(0.02, 0.18, local_y)) * sky_gate;
+                        let sky_gate = if is_clean_yuv_burst {
+                            smoothstep(sky_floor, sky_floor * 6.0 + 0.004, y_val)
+                        } else {
+                            smoothstep(sky_floor, sky_floor * 3.5 + 0.012, y_val)
+                        };
+                        let local_dark = 1.0 - smoothstep(0.015, if is_clean_yuv_burst { 0.26 } else { 0.18 }, local_y);
+                        let shadow_boost = 1.0 + shadow_lift * local_dark * sky_gate;
                         let y_adj = y_val * shadow_boost;
 
-                        let toe_y = if y_adj < 0.04 {
+                        let toe_y = if toe_strength > 1e-5 && y_adj < 0.04 {
                             let blend = 1.0 - smoothstep(0.008, 0.04, y_adj);
                             y_adj * (1.0 - blend * (toe_strength / (y_adj + toe_strength)))
                         } else {
@@ -1032,8 +1048,8 @@ impl NightSession {
                         let sharp_y = if do_dark_cloth_clean {
                             let cloth_w = ((72.0 - y_c) / 56.0).clamp(0.0, 1.0) * 0.62;
                             (y_c * (1.0 - cloth_w) + (acc_bilat / wy_s) * cloth_w).clamp(0.0, 255.0)
-                        } else if abs_d > 4.2 && abs_d < 24.0 && y_c > 24.0 && y_c < 238.0 {
-                            (y_c + (detail * detail_gain).clamp(-7.0, 7.0)).clamp(0.0, 255.0)
+                        } else if abs_d > (if is_clean_yuv_burst { 2.2 } else { 4.2 }) && abs_d < 28.0 && y_c > 16.0 && y_c < 240.0 {
+                            (y_c + (detail * detail_gain).clamp(-9.0, 9.0)).clamp(0.0, 255.0)
                         } else {
                             y_c
                         };
