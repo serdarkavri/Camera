@@ -433,7 +433,8 @@ impl NightSession {
     ///   0 = Gece Modu (3-Kare MAXIMIZE_QUALITY -> piksellenmesiz, tertemiz doku)
     ///   1 = HDR+ (0.0 EV sabit referans + -1.5 EV pürüzsüz parlama kurtarma)
     ///   2 = 3x/5x Telefoto (2-Kare hızlı netlik füzyonu)
-    ///   3 = Selfie Gece (3-Kare doğal cilt dokusu koruyucu)
+    ///   3 = Selfie Gece (2-Kare doğal cilt dokusu koruyucu)
+    ///   4 = Ön Kamera Gündüz/İç Mekan 2-Kare Hızlı MFNR + Gerçek Doğal Ten Tonu
     pub fn finalize_to_rgba(&self, out_rgba: &mut [u8], mode: i32) -> bool {
         let w = self.width;
         let h = self.height;
@@ -506,7 +507,7 @@ impl NightSession {
                 .enumerate()
                 .for_each(|(i, (((r_o, g_o), b_o), w_o))| {
                     let ri = i * 3;
-                    let base_w = 2.0f32;
+                    let base_w = if mode == 4 { 1.35f32 } else { 2.0f32 };
                     *r_o = s2l[ref_frame.rgb[ri] as usize] * base_w;
                     *g_o = s2l[ref_frame.rgb[ri + 1] as usize] * base_w;
                     *b_o = s2l[ref_frame.rgb[ri + 2] as usize] * base_w;
@@ -612,6 +613,8 @@ impl NightSession {
 
                             let sigma = if mode == 1 {
                                 0.026 + 0.060 * ref_y.sqrt()
+                            } else if mode == 4 {
+                                0.028 + 0.065 * ref_y.sqrt()
                             } else {
                                 0.032 + 0.075 * ref_y.sqrt()
                             };
@@ -708,6 +711,7 @@ impl NightSession {
                 0 => (0.20f32, 0.68f32, 0.004f32, 0.012f32, 0.16f32), // Gece: piksellenmesiz temiz doku + doğal siyah
                 1 => (0.08f32, 0.68f32, 0.003f32, 0.010f32, 0.12f32), // HDR+: 1:1 doğal yüz & duvar + patlamasız pencere
                 3 => (0.10f32, 0.70f32, 0.003f32, 0.010f32, 0.12f32), // Selfie Gece: doğal gözenek & sakal
+                4 => (0.06f32, 0.76f32, 0.002f32, 0.010f32, 0.10f32), // Ön 2-Kare MFNR: 1:1 canlı yüz + gerçek gün ışığı kontrastı
                 _ => (0.04f32, 0.72f32, 0.005f32, 0.012f32, 0.16f32), // 3x/5x Telefoto: net doğal kontrast
             };
             let headroom = 0.996 - shoulder_start;
@@ -838,45 +842,73 @@ impl NightSession {
                         let cr_c = (r0 - y_c) * 0.6350;
                         let skin_w = skin_prob_ycbcr(cb_c, cr_c);
 
-                        // Yalnızca derin gölgelerde (<68) kenar-korumalı 3x3 chroma temizliği
-                        let (clean_cb, clean_cr) = if y_c >= 68.0 {
+                        // Gölge chroma temizliği (Ön 2-Kare MFNR modunda koyu mont/kazak için Y < 96)
+                        let chroma_ceil = if mode == 4 { 96.0f32 } else { 68.0f32 };
+                        let (mut clean_cb, mut clean_cr) = if y_c >= chroma_ceil {
                             (cb_c, cr_c)
                         } else {
                             let mut wc_sum = 1.0f32;
                             let mut acc_cb = cb_c;
                             let mut acc_cr = cr_c;
-                            for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                            for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
                                 let ni = (((y as isize + oy) as usize) * w + ((x as isize + ox) as usize)) * 3;
                                 let nr = mapped_rgb[ni] as f32;
                                 let ng = mapped_rgb[ni + 1] as f32;
                                 let nb = mapped_rgb[ni + 2] as f32;
                                 let ny = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
-                                let dy = (ny - y_c) * 0.14;
+                                let dy = (ny - y_c) * 0.12;
                                 let wc = fast_exp_neg(dy * dy);
                                 acc_cb += (nb - ny) * 0.5389 * wc;
                                 acc_cr += (nr - ny) * 0.6350 * wc;
                                 wc_sum += wc;
                             }
-                            let blend = ((68.0 - y_c) / 54.0).clamp(0.0, 1.0);
+                            let blend = ((chroma_ceil - y_c) / (chroma_ceil - 14.0)).clamp(0.0, 1.0)
+                                * (if mode == 4 { 1.0 - 0.55 * skin_w } else { 1.0 });
                             (
                                 cb_c * (1.0 - blend) + (acc_cb / wc_sum) * blend,
                                 cr_c * (1.0 - blend) + (acc_cr / wc_sum) * blend,
                             )
                         };
 
-                        // Piksellenme yapmayan nazik yapısal kenar netliği (hiçbir pikseli bulandırmaz!)
+                        // FAZ 20 (mode 4): Kapalı/bulutlu gün ışığındaki soğuk pembe-gri ten kaymasını
+                        // yeşil kanal EKLEMEDEN gerçek, canlı doğal gün ışığı ten tonuna dengeler!
+                        if mode == 4 && skin_w > 0.25 && y_c > 55.0 && y_c < 228.0 {
+                            if clean_cb > -11.5 {
+                                let warm_shift = ((clean_cb + 11.5) * 0.22).min(2.4) * skin_w;
+                                clean_cb -= warm_shift;
+                            }
+                            if clean_cb > -12.0 && clean_cr > 16.5 {
+                                let magenta_tame = ((clean_cr - 16.5) * 0.12).min(1.6) * skin_w;
+                                clean_cr -= magenta_tame;
+                            }
+                        }
+
+                        // Piksellenme yapmayan yapısal kenar netliği + mode 4'te yalnız koyu kıyafet gölge temizliği
                         let mut acc_y = 0.0f32;
+                        let mut wy_s = 1.0f32;
+                        let mut acc_bilat = y_c;
+                        let do_dark_cloth_clean = mode == 4 && y_c < 72.0 && skin_w < 0.25;
                         for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                             let ni = (((y as isize + oy) as usize) * w + ((x as isize + ox) as usize)) * 3;
-                            acc_y += 0.2126 * mapped_rgb[ni] as f32
+                            let ny = 0.2126 * mapped_rgb[ni] as f32
                                 + 0.7152 * mapped_rgb[ni + 1] as f32
                                 + 0.0722 * mapped_rgb[ni + 2] as f32;
+                            acc_y += ny;
+                            if do_dark_cloth_clean {
+                                let dy = (ny - y_c) * 0.085;
+                                let wy = fast_exp_neg(dy * dy);
+                                acc_bilat += ny * wy;
+                                wy_s += wy;
+                            }
                         }
                         let avg4 = acc_y * 0.25;
                         let detail = y_c - avg4;
                         let abs_d = detail.abs();
 
-                        let sharp_y = if abs_d > 4.0 && abs_d < 24.0 && y_c > 24.0 && y_c < 238.0 {
+                        let sharp_y = if do_dark_cloth_clean {
+                            let cloth_w = ((72.0 - y_c) / 56.0).clamp(0.0, 1.0) * 0.62;
+                            (y_c * (1.0 - cloth_w) + (acc_bilat / wy_s) * cloth_w).clamp(0.0, 255.0)
+                        } else if abs_d > 4.2 && abs_d < 24.0 && y_c > 24.0 && y_c < 238.0 {
                             (y_c + (detail * detail_gain).clamp(-7.0, 7.0)).clamp(0.0, 255.0)
                         } else {
                             y_c

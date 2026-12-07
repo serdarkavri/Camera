@@ -427,6 +427,12 @@ object M3eSettingsSheet {
         ) { settings.audioFocusProfile = it }
 
         addToggleRow(
+            title = "Ön Kamera 2-Kare Hızlı MFNR & Gerçek Ton (Rust)",
+            subtitle = "2 ardışık kareyi birleştirip yüz ve koyu kıyafet kumlanmasını doku bozmadan siler, gerçek ten tonu verir",
+            initial = settings.frontDayMfnrEnabled
+        ) { settings.frontDayMfnrEnabled = it }
+
+        addToggleRow(
             title = "Ön Kamera Mikro-Halka Yumuşatma (Rust)",
             subtitle = "Kapalıyken vizörle 1:1 aynı ProVisual renk ve sıfır çift-JPEG; açıksa yalnız sert 1px halkaları yumuşatır",
             initial = settings.frontNaturalSkinRefine

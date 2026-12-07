@@ -100,7 +100,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz19"
+        private const val TAG = "M3eHardwareFaz20"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1474,6 +1474,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             selectedZoom >= 1.8f -> "Fotoğraf • 2x ProVisual"
             resolutionTier == ResolutionTier.MP_200 -> if (native200MpSpec != null) "200MP • Sensör Ultra-HD" else "200MP→48MP • Rust MFSR"
             resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontDayMfnrEnabled -> "Ön Kamera • 2-Kare MFNR + Doğal Ton"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontNaturalSkinRefine -> "Ön Kamera • 12MP Mikro-Halka"
             lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön Kamera • 12MP ProVisual"
             else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual"
@@ -1842,6 +1843,23 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 rustMode = RustComputationalBridge.MODE_TELEPHOTO_CLARITY,
                 prefix = "S25U_TELE_${String.format(Locale.US, "%.0fx", selectedZoom)}",
                 uiTitle = "${String.format(Locale.US, "%.0fx", selectedZoom)} Telefoto Net",
+                useGyroWait = false,
+                useSelfieLight = false
+            )
+            return
+        }
+
+        // FAZ 20: Ön Kamera 2-Kare Hızlı MFNR (0.0 EV, 0.0 EV) + Gerçek Doğal Ten Tonu:
+        // Yüz, alın, yanak ve koyu mont/kazak kumlanmasını gözenek/sakal dokusunu bozmadan temizler!
+        if (lensFacing == CameraSelector.LENS_FACING_FRONT &&
+            settings.frontDayMfnrEnabled &&
+            RustComputationalBridge.isNativeReady
+        ) {
+            captureRustMultiFrameFusion(
+                evSchedule = listOf(0.0f, 0.0f),
+                rustMode = RustComputationalBridge.MODE_FRONT_DAY_MFNR,
+                prefix = "S25U_FRONT_MFNR",
+                uiTitle = "Ön 2-Kare MFNR",
                 useGyroWait = false,
                 useSelfieLight = false
             )
@@ -2394,7 +2412,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                                 val outBmp = Bitmap.createBitmap(sessionW, sessionH, Bitmap.Config.ARGB_8888)
                                                 outBmp.copyPixelsFromBuffer(buf)
                                                 val baos = ByteArrayOutputStream()
-                                                outBmp.compress(Bitmap.CompressFormat.JPEG, settings.jpegQuality, baos)
+                                                val outQ = if (rustMode == RustComputationalBridge.MODE_FRONT_DAY_MFNR) max(settings.jpegQuality, 98) else settings.jpegQuality
+                                                outBmp.compress(Bitmap.CompressFormat.JPEG, outQ, baos)
                                                 outBmp.recycle()
                                                 val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                                                 saveJpegBytesToGallery(baos.toByteArray(), "${prefix}_$ts.jpg", uiTitle)

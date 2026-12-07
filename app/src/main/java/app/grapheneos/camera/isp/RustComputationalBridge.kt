@@ -10,6 +10,7 @@ object RustComputationalBridge {
     const val MODE_DAY_HDR = 1
     const val MODE_TELEPHOTO_CLARITY = 2
     const val MODE_SELFIE_NIGHT = 3
+    const val MODE_FRONT_DAY_MFNR = 4
 
     const val PERF_ECO_3 = 0
     const val PERF_BALANCED_5 = 1

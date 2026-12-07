@@ -149,6 +149,11 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("shadow_denoise_enabled", true)
         set(v) = prefs.edit().putBoolean("shadow_denoise_enabled", v).apply()
 
+    // --- 9. Faz 20 Ön Kamera 2-Kare Hızlı MFNR & Gerçek Doğal Ten Tonu ---
+    var frontDayMfnrEnabled: Boolean
+        get() = prefs.getBoolean("front_day_mfnr_enabled", true)
+        set(v) = prefs.edit().putBoolean("front_day_mfnr_enabled", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
