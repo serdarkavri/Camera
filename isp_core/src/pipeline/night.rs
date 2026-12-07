@@ -937,12 +937,23 @@ impl NightSession {
             // 1.0x .. 5.6x (Arka Gece) / 4.2x (Selfie Gece) aydınlatırken parlak kapı/lambaları korur!
             let mut sorted_luma = base_luma.clone();
             sorted_luma.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p03_lin = if sorted_luma.is_empty() {
+                0.0
+            } else {
+                sorted_luma[(sorted_luma.len() as f32 * 0.03) as usize]
+            };
             let p50_lin = if sorted_luma.is_empty() {
                 0.05
             } else {
                 sorted_luma[sorted_luma.len() / 2]
             };
-            let scene_darkness = ((0.085 - p50_lin) / 0.085).clamp(0.0, 1.0);
+            // FAZ 35: Karanlık sahnelerde sütlü gri pus tabanını (8942.jpg p5=28) optik siyah noktasına oturt
+            let dark_haze_floor = if is_night_mode && p03_lin > 0.0045 {
+                ((p03_lin - 0.0035) * 0.65).clamp(0.0, 0.014)
+            } else {
+                0.0
+            };
+            let scene_darkness = ((0.085 - (p50_lin - dark_haze_floor).max(0.0)) / 0.085).clamp(0.0, 1.0);
 
             let is_clean_yuv_burst = self.frames.len() >= 5;
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
@@ -997,9 +1008,9 @@ impl NightSession {
                             + smooth_luma[by1 * bw + bx1] * btx * bty;
 
                         let ci = src_off + x * 3;
-                        let mut r = lin_rgb[ci];
-                        let mut g = lin_rgb[ci + 1];
-                        let mut b = lin_rgb[ci + 2];
+                        let mut r = (lin_rgb[ci] - dark_haze_floor).max(0.0);
+                        let mut g = (lin_rgb[ci + 1] - dark_haze_floor).max(0.0);
+                        let mut b = (lin_rgb[ci + 2] - dark_haze_floor).max(0.0);
                         let mut y_val = 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
                         if let Some(ref f_map) = flare_veil {

@@ -20,12 +20,13 @@ import java.util.concurrent.ConcurrentHashMap
  */
 @SuppressLint("UnsafeOptInUsageError")
 object SamsungVendorTagEngine {
-    private const val TAG = "VendorTagEngineFaz29"
+    private const val TAG = "VendorTagEngineFaz35"
 
     data class DiscoveredVendorKeys(
         val samsungLiveHdr: CaptureRequest.Key<*>? = null,
         val samsungMfnrOrDynamicShot: CaptureRequest.Key<*>? = null,
         val samsungShootingMode: CaptureRequest.Key<*>? = null,
+        val samsungNightOrAiIsp: CaptureRequest.Key<*>? = null,
         val qcomMctf3dnr: CaptureRequest.Key<*>? = null,
         val qcomSharpness: CaptureRequest.Key<*>? = null,
         val sessionParameterKeys: List<CaptureRequest.Key<*>> = emptyList(),
@@ -98,6 +99,7 @@ object SamsungVendorTagEngine {
         var liveHdr: CaptureRequest.Key<*>? = null
         var mfnr: CaptureRequest.Key<*>? = null
         var shootingMode: CaptureRequest.Key<*>? = null
+        var nightOrAiIsp: CaptureRequest.Key<*>? = null
         var mctf: CaptureRequest.Key<*>? = null
         var sharpness: CaptureRequest.Key<*>? = null
         val matched = mutableListOf<String>()
@@ -124,6 +126,11 @@ object SamsungVendorTagEngine {
                     shootingMode = key
                     used = true
                 }
+                nightOrAiIsp == null && (low.contains("samsung") &&
+                    (low.contains("supernight") || low.contains("nightmode") || low.contains("aiisp") || low.contains("provisual"))) -> {
+                    nightOrAiIsp = key
+                    used = true
+                }
                 mctf == null && (low.contains("mctf") ||
                     (low.contains("qcamera3") && low.contains("temporal") && low.contains("nr"))) -> {
                     mctf = key
@@ -148,6 +155,7 @@ object SamsungVendorTagEngine {
             samsungLiveHdr = liveHdr,
             samsungMfnrOrDynamicShot = mfnr,
             samsungShootingMode = shootingMode,
+            samsungNightOrAiIsp = nightOrAiIsp,
             qcomMctf3dnr = mctf,
             qcomSharpness = sharpness,
             sessionParameterKeys = matchedSessionKeys,
@@ -205,7 +213,7 @@ object SamsungVendorTagEngine {
     ): CaptureRequest? {
         if (!settings.rootVendorTagInjection) return null
         val keys = getKeysForCamera(context, cameraId)
-        if (keys.sessionParameterKeys.isEmpty() && keys.qcomMctf3dnr == null) return null
+        if (keys.sessionParameterKeys.isEmpty() && keys.qcomMctf3dnr == null && keys.samsungShootingMode == null) return null
 
         return try {
             val template = if (isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
@@ -213,8 +221,16 @@ object SamsungVendorTagEngine {
             for (sKey in keys.sessionParameterKeys) {
                 setIntKeySafe(reqBuilder, sKey, 1)
             }
-            if (keys.qcomMctf3dnr != null) {
-                setIntKeySafe(reqBuilder, keys.qcomMctf3dnr, 1)
+            setIntKeySafe(reqBuilder, keys.qcomMctf3dnr, 1)
+            // FAZ 35: Samsung AI ISP ShootingMode Sinyali (1 = Photo/Auto, 3 = Video, 16 = Night)
+            val shootVal = when {
+                isVideo -> 3
+                isNight -> 16
+                else -> 1
+            }
+            setIntKeySafe(reqBuilder, keys.samsungShootingMode, shootVal)
+            if (isNight) {
+                setIntKeySafe(reqBuilder, keys.samsungNightOrAiIsp, 1)
             }
             if (isNight || isVideo) {
                 setIntKeySafe(reqBuilder, keys.samsungLiveHdr, 1)
@@ -238,13 +254,17 @@ object SamsungVendorTagEngine {
         val keys = getKeysForCamera(context, cameraId)
         if (keys.count == 0) return
         try {
+            val shootVal = when {
+                isVideo -> 3
+                isNight -> 16
+                else -> 1
+            }
+            setIntKeySafe(builder, keys.samsungShootingMode, shootVal)
             setIntKeySafe(builder, keys.samsungLiveHdr, 1)
-            // MCTF zamansal 3DNR hem Video hem Fotoğraf/Gece oturumlarında aktif!
             setIntKeySafe(builder, keys.qcomMctf3dnr, 1)
-            if (isVideo || isNight) {
-                setIntKeySafe(builder, keys.samsungMfnrOrDynamicShot, 1)
-            } else {
-                setIntKeySafe(builder, keys.samsungMfnrOrDynamicShot, 1)
+            setIntKeySafe(builder, keys.samsungMfnrOrDynamicShot, 1)
+            if (isNight) {
+                setIntKeySafe(builder, keys.samsungNightOrAiIsp, 1)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Camera2 vendor tag enjeksiyonu atlandı", e)
@@ -257,21 +277,29 @@ object SamsungVendorTagEngine {
         lensFacingCamera2: Int,
         physicalId: String?,
         ext: Camera2Interop.Extender<T>,
-        isVideo: Boolean
+        isVideo: Boolean,
+        isNight: Boolean = false
     ) {
         if (!settings.rootVendorTagInjection) return
         val keys = getKeysForLensFacing(context, lensFacingCamera2, physicalId)
         if (keys.count == 0) return
         try {
+            val shootVal = when {
+                isVideo -> 3
+                isNight -> 16
+                else -> 1
+            }
+            setIntKeyInteropSafe(ext, keys.samsungShootingMode, shootVal)
             setIntKeyInteropSafe(ext, keys.samsungLiveHdr, 1)
             // CameraX `Preview.Builder` üzerinden `SessionConfiguration.setSessionParameters` içine
-            // `enableMCTFwithReferenceFrame = 1` aktarılır (Video + Fotoğraf 3DNR)!
+            // `enableMCTFwithReferenceFrame = 1` + Samsung AI ISP sinyali aktarılır!
             setIntKeyInteropSafe(ext, keys.qcomMctf3dnr, 1)
             for (sKey in keys.sessionParameterKeys) {
                 setIntKeyInteropSafe(ext, sKey, 1)
             }
-            if (isVideo) {
-                setIntKeyInteropSafe(ext, keys.samsungMfnrOrDynamicShot, 1)
+            setIntKeyInteropSafe(ext, keys.samsungMfnrOrDynamicShot, 1)
+            if (isNight) {
+                setIntKeyInteropSafe(ext, keys.samsungNightOrAiIsp, 1)
             }
         } catch (e: Exception) {
             Log.w(TAG, "CameraX vendor tag enjeksiyonu atlandı", e)
@@ -288,8 +316,10 @@ object SamsungVendorTagEngine {
         val keys = getKeysForLensFacing(context, lensFacingCamera2, null)
         if (keys.count == 0) return
         try {
+            setIntKeyOptionsSafe(opts, keys.samsungShootingMode, 3)
             setIntKeyOptionsSafe(opts, keys.qcomMctf3dnr, 1)
             setIntKeyOptionsSafe(opts, keys.samsungLiveHdr, 1)
+            setIntKeyOptionsSafe(opts, keys.samsungMfnrOrDynamicShot, 1)
         } catch (_: Exception) {}
     }
 }

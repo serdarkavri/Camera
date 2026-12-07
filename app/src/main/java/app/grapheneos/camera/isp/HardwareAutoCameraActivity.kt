@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz34"
+        private const val TAG = "M3eHardwareFaz35"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -709,14 +709,6 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
                 .setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                .setCaptureRequestOption(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
-                .setCaptureRequestOption(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
-                .setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
-                .setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                b.setCaptureRequestOption(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
-            }
             val c2Facing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraCharacteristics.LENS_FACING_BACK
             } else {
@@ -1062,8 +1054,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
         // Portre modunda Rust Anatomik Bokeh çalışsın; Fotoğraf/Gece/HDR'de ProVisual Extension kullan
         val candidates = when (photoSubMode) {
-            // FAZ 32: Gece modu kendi 8-kare Night Sight motorunu kullandığı için ağır OEM NIGHT extension bağlanmaz (hızlı unbind!)
-            PhotoSubMode.NIGHT -> emptyList()
+            // FAZ 35: Gece modunda Samsung NPU ProVisual AI ISP (ExtensionMode.NIGHT -> AUTO) sinyalini bağla!
+            PhotoSubMode.NIGHT -> listOf(ExtensionMode.NIGHT, ExtensionMode.AUTO)
             PhotoSubMode.HDR -> listOf(ExtensionMode.HDR, ExtensionMode.AUTO)
             PhotoSubMode.PHOTO -> listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
             PhotoSubMode.PORTRAIT -> if (isFront) listOf(ExtensionMode.AUTO) else emptyList()
@@ -1254,29 +1246,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                     videoFpsRange
                 )
+                // FAZ 35: Samsung ProVisual AI Video ISP'nin yerel NPU 3DNR ve ton eğrisini bozmamak için
+                // yalnızca NOISE_REDUCTION_HIGH_QUALITY + Samsung ShootingMode(3) + MCTF sinyali gönderilir!
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.NOISE_REDUCTION_MODE,
                     CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                )
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.EDGE_MODE,
-                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                )
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.HOT_PIXEL_MODE,
-                    CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
-                )
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.SHADING_MODE,
-                    CaptureRequest.SHADING_MODE_HIGH_QUALITY
-                )
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
-                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
-                )
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.TONEMAP_MODE,
-                    CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
                 )
                 if (wantVideoHdr10) {
                     previewBuilder.setDynamicRange(DynamicRange.HLG_10_BIT)
@@ -1297,7 +1271,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 CameraCharacteristics.LENS_FACING_FRONT
             }
             SamsungVendorTagEngine.applyToCameraXExtender(
-                this, settings, c2FacingPrev, boundPhysicalCameraId, previewExt, isVideoMode
+                this, settings, c2FacingPrev, boundPhysicalCameraId, previewExt, isVideoMode,
+                isNight = (!isVideoMode && photoSubMode == PhotoSubMode.NIGHT)
             )
         }
 
@@ -1610,6 +1585,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         val engineTag = when {
             isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps${if (activeVideoIsHdr10) " HDR10" else " 3DNR"} • ${audioFocusProfile.shortLabel}"
+            photoSubMode == PhotoSubMode.NIGHT && (activeExtensionMode == ExtensionMode.NIGHT || activeExtensionMode == ExtensionMode.AUTO) ->
+                if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                    "Selfie Gece • Samsung AI ISP"
+                } else {
+                    "Gece • Samsung AI ISP Nightography"
+                }
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
             photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Night Sight HDR+"
@@ -1824,8 +1805,18 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         when (photoSubMode) {
             PhotoSubMode.NIGHT -> {
-                if (RustComputationalBridge.isNativeReady) {
-                    // FAZ 31: Google Night Sight / Apple Night Mode 8-Kare Uzun Pozlamalı YUV Burst + HDR+ Ton Haritalama!
+                // FAZ 35: Samsung AI ISP (ExtensionMode.NIGHT / AUTO) bağlıysa doğrudan donanım NPU
+                // Nightography motorunu çalıştır; ardından arka planda Rust Pro PSF dekonvolüsyon tamamlar!
+                if (activeExtensionMode == ExtensionMode.NIGHT || activeExtensionMode == ExtensionMode.AUTO) {
+                    statusText.text = "Samsung AI ISP Nightography Çekiyor..."
+                    if (isFront && useIllum) {
+                        activateSelfieIllumination()
+                        mainHandler.postDelayed({ captureDirectHardwarePhoto() }, 320L)
+                    } else {
+                        captureDirectHardwarePhoto()
+                    }
+                } else if (RustComputationalBridge.isNativeReady) {
+                    // Yardımcı lenslerde (.6x / 3x / 5x) 8-Kare Night Sight YUV Burst motoru!
                     captureTrueYuvBurstMfnr(
                         frameCount = 8,
                         rustMode = if (isFront) RustComputationalBridge.MODE_SELFIE_NIGHT else RustComputationalBridge.MODE_NIGHT_HDR,
@@ -1833,13 +1824,6 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         uiTitle = if (isFront) "Night Sight Selfie" else "Night Sight 8-Kare",
                         useSelfieLight = useIllum
                     )
-                } else if (activeExtensionMode == ExtensionMode.NIGHT) {
-                    if (isFront && useIllum) {
-                        activateSelfieIllumination()
-                        mainHandler.postDelayed({ captureDirectHardwarePhoto() }, 240L)
-                    } else {
-                        captureDirectHardwarePhoto()
-                    }
                 } else if (isFront) {
                     captureRustMultiFrameFusion(
                         evSchedule = listOf(0.0f, 0.0f, 0.0f, 0.0f),
