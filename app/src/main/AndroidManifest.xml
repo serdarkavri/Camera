@@ -28,6 +28,7 @@
     </queries>
 
     <application
+        android:largeHeap="true"
         android:name=".App"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/full_backup_content"

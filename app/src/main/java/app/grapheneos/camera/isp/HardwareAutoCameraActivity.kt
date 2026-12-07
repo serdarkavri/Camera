@@ -10,7 +10,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.ImageFormat
 import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.graphics.Typeface
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -94,7 +97,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz12"
+        private const val TAG = "M3eHardwareFaz13"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1217,8 +1220,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     .setJpegQuality(settings.jpegQuality)
                     .setTargetRotation(targetRot)
 
-                val useBase12Mp = photoSubMode != PhotoSubMode.PHOTO || boundPhysicalCameraId != null
-                val targetSize = findBestResolutionForTier(if (useBase12Mp) ResolutionTier.MP_12 else resolutionTier)
+                // CameraX daima saf 12MP (4000x3000) bağlanır; gerçek donanım 50MP/200MP
+                // HighResCamera2Capture üzerinden, HAL kilitliyse 4x12MP -> 48MP NV21 MFSR ile çalışır.
+                val targetSize = findBestResolutionForTier(ResolutionTier.MP_12)
                 if (targetSize != null) {
                     val resSelector = ResolutionSelector.Builder()
                         .setResolutionStrategy(
@@ -1898,6 +1902,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     RustComputationalBridge.superResAbortSession(srHandle)
                     srHandle = 0L
                 }
+                inBuf = null
             }
             runOnUiThread {
                 isCapturingPhoto = false
@@ -1916,12 +1921,16 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         shutterRing.updateCaptureProgress(done.toFloat() / totalFrames.toFloat())
                         statusText.text = "48MP MFSR • Kare $done/$totalFrames"
 
-                        val bmp = decodeOrientedBitmap(image)
+                        // KRİTİK (FAZ 13): Decode ve Rust aktarımı arka planda SIRALI yapılır;
+                        // bellekte aynı anda ASLA 1'den fazla 12MP Bitmap birikmez!
                         processingExecutor.execute {
+                            var bmp: Bitmap? = null
                             try {
+                                bmp = decodeOrientedBitmap(image)
                                 if (srHandle == 0L) {
-                                    baseW = bmp.width
-                                    baseH = bmp.height
+                                    // Güvenlik sınırı: beklenmedik büyük kare gelirse 4080px'e indirge
+                                    baseW = (bmp.width.coerceAtMost(4080)) and 1.inv()
+                                    baseH = (bmp.height.coerceAtMost(4080)) and 1.inv()
                                     srHandle = RustComputationalBridge.superResCreateSession(baseW, baseH)
                                     inBuf = ByteBuffer.allocateDirect(baseW * baseH * 4)
                                 }
@@ -1938,42 +1947,91 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 buf.rewind()
                                 if (working != bmp) working.recycle()
                                 bmp.recycle()
+                                bmp = null
 
                                 RustComputationalBridge.superResAddFrame(srHandle, buf)
 
-                                if (done >= totalFrames) {
+                                if (done < totalFrames) {
+                                    runOnUiThread { fireNextSrFrame() }
+                                } else {
+                                    // 48MB giriş tamponunu finalizasyondan ÖNCE serbest bırak
+                                    inBuf = null
                                     runOnUiThread {
                                         shutterRing.startProcessingSpin()
                                         statusText.text = "Rust 48MP MFSR İşleniyor..."
                                     }
+
                                     val outW = baseW * 2
                                     val outH = baseH * 2
-                                    val out2xBuf = ByteBuffer.allocateDirect(outW * outH * 4)
-                                    val ok = RustComputationalBridge.superResFinalize2xAndFree(srHandle, out2xBuf)
+                                    val nv21Size = outW * outH + (outW * outH) / 2
+                                    // 192MB RGBA + 192MB Bitmap yerine yalnızca 72MB NV21 DirectByteBuffer!
+                                    var outNv21Buf: ByteBuffer? = ByteBuffer.allocateDirect(nv21Size)
+                                    val ok = RustComputationalBridge.superResFinalize2xToNv21AndFree(srHandle, outNv21Buf!!)
                                     srHandle = 0L
-                                    if (ok) {
-                                        out2xBuf.rewind()
-                                        val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                                        outBmp.copyPixelsFromBuffer(out2xBuf)
-                                        val baos = ByteArrayOutputStream()
-                                        outBmp.compress(Bitmap.CompressFormat.JPEG, max(settings.jpegQuality, 96), baos)
-                                        outBmp.recycle()
-                                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                                        val label = if (resolutionTier == ResolutionTier.MP_200) "48MP MFSR (HAL 200MP Kilitli)" else "48MP Rust MFSR"
-                                        saveJpegBytesToGallery(baos.toByteArray(), "S25U_48MP_MFSR_$ts.jpg", label)
-                                    } else {
+
+                                    if (!ok) {
+                                        outNv21Buf = null
                                         abortSr("MFSR işleme hatası")
+                                        return@execute
+                                    }
+
+                                    val nv21Bytes = ByteArray(nv21Size)
+                                    outNv21Buf!!.rewind()
+                                    outNv21Buf!!.get(nv21Bytes)
+                                    outNv21Buf = null
+
+                                    // Doğrudan MediaStore OutputStream'e donanım libjpeg-turbo ile akışla yaz (SIFIR Bitmap, SIFIR BAOS!)
+                                    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                    val filename = "S25U_48MP_MFSR_$ts.jpg"
+                                    val cv = ContentValues().apply {
+                                        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                                        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera")
+                                            put(MediaStore.Images.Media.IS_PENDING, 1)
+                                        }
+                                    }
+                                    val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                                    if (uri != null) {
+                                        val yuvImg = YuvImage(nv21Bytes, ImageFormat.NV21, outW, outH, null)
+                                        contentResolver.openOutputStream(uri)?.use { outStream ->
+                                            yuvImg.compressToJpeg(
+                                                Rect(0, 0, outW, outH),
+                                                max(settings.jpegQuality, 96),
+                                                outStream
+                                            )
+                                        }
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                            val doneCv = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                                            contentResolver.update(uri, doneCv, null, null)
+                                        }
+                                        M3eLaunchGuard.lastCapturedUri = uri
+                                        M3eLaunchGuard.lastCapturedIsVideo = false
+                                    }
+
+                                    val label = if (resolutionTier == ResolutionTier.MP_200) {
+                                        "48MP MFSR (HAL 200MP Kilitli)"
+                                    } else {
+                                        "48MP Rust MFSR"
+                                    }
+                                    runOnUiThread {
+                                        deactivateSelfieIllumination()
+                                        isCapturingPhoto = false
+                                        shutterRing.stopAndHide()
+                                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                                        statusText.text = "Kaydedildi • $label"
+                                        M3eTheme.loadLatestMediaThumbnail(
+                                            this@HardwareAutoCameraActivity,
+                                            galleryThumbView,
+                                            galleryVideoBadge
+                                        )
                                     }
                                 }
                             } catch (t: Throwable) {
-                                bmp.recycle()
+                                try { bmp?.recycle() } catch (_: Exception) {}
                                 Log.e(TAG, "Rust MFSR hatası", t)
-                                abortSr("MFSR bellek/işleme hatası")
+                                abortSr("MFSR hatası: ${t.javaClass.simpleName}")
                             }
-                        }
-
-                        if (done < totalFrames) {
-                            fireNextSrFrame()
                         }
                     }
 

@@ -560,3 +560,32 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_su
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_superResFinalize2xToNv21AndFree(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    out_nv21_2x_buf: JByteBuffer,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let session = unsafe { Box::from_raw(handle as *mut SuperResSession) };
+    let ptr = match env.get_direct_buffer_address(&out_nv21_2x_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&out_nv21_2x_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    let ok = session.finalize_2x_to_nv21(out_slice);
+    drop(session);
+    if ok {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+

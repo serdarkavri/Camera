@@ -431,6 +431,27 @@ object M3eTheme {
                     bmp = appCtx.contentResolver.loadThumbnail(targetUri, Size(sizePx, sizePx), null)
                 } catch (_: Exception) {}
             }
+            if (bmp == null && targetUri != null && !isVideo) {
+                try {
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    appCtx.contentResolver.openInputStream(targetUri)?.use {
+                        android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+                    }
+                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                        var sample = 1
+                        while (bounds.outWidth / (sample * 2) >= sizePx && bounds.outHeight / (sample * 2) >= sizePx) {
+                            sample *= 2
+                        }
+                        val decOpts = android.graphics.BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                        }
+                        appCtx.contentResolver.openInputStream(targetUri)?.use {
+                            bmp = android.graphics.BitmapFactory.decodeStream(it, null, decOpts)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
 
             val finalUri = targetUri
             val finalIsVideo = isVideo

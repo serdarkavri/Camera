@@ -54,8 +54,24 @@ object HighResCamera2Capture {
             var bestSpec: HighResSpec? = null
             var bestDiff = Long.MAX_VALUE
 
+            // Hem mantıksal ID'leri hem de içlerindeki tüm fiziksel sensör ID'lerini (API 28+) topla
+            val candidateIds = LinkedHashSet<String>()
             for (id in cm.cameraIdList) {
-                val chars = cm.getCameraCharacteristics(id)
+                candidateIds.add(id)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try {
+                        val c = cm.getCameraCharacteristics(id)
+                        candidateIds.addAll(c.physicalCameraIds)
+                    } catch (_: Exception) {}
+                }
+            }
+
+            for (id in candidateIds) {
+                val chars = try {
+                    cm.getCameraCharacteristics(id)
+                } catch (_: Exception) {
+                    continue
+                }
                 if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
                 val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 

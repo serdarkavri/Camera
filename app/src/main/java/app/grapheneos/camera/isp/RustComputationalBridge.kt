@@ -125,4 +125,5 @@ object RustComputationalBridge {
     external fun superResAddFrame(handle: Long, rgbaBuffer: ByteBuffer): Boolean
     external fun superResFinalize2xAndFree(handle: Long, outRgba2xBuffer: ByteBuffer): Boolean
     external fun superResAbortSession(handle: Long)
+    external fun superResFinalize2xToNv21AndFree(handle: Long, outNv212xBuffer: ByteBuffer): Boolean
 }

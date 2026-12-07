@@ -381,4 +381,182 @@ impl SuperResSession {
 
         true
     }
+
+    /// FAZ 13: Sıfır-OOM Doğrudan 2× NV21 (Y + VU) Süper Çözünürlük Füzyonu:
+    /// - 8000×6000 çıktı için 192MB RGBA + 192MB Bitmap yerine yalnızca 72MB NV21 üretir (%81 daha az RAM!).
+    /// - Derin siyah tabanı + yumuşak parlama omuzu ile yüksek kontrastlı, temiz 48MP çıktı verir.
+    /// - Y-kanalı 2× mikro-netleştirmesi için 48MB kopya yerine yalnızca 5 satırlık (~40 KB) tampon kullanır.
+    pub fn finalize_2x_to_nv21(&self, out_nv21: &mut [u8]) -> bool {
+        let w = self.width;
+        let h = self.height;
+        let out_w = w * 2;
+        let out_h = h * 2;
+        let y_len = out_w * out_h;
+        let uv_len = (out_w * out_h) / 2;
+        if self.frames.is_empty() || out_nv21.len() < y_len + uv_len {
+            return false;
+        }
+
+        // En keskin referans kareyi seç
+        let mut ref_idx = 0usize;
+        let mut best_sharp = -1.0f32;
+        for (i, f) in self.frames.iter().enumerate() {
+            if f.sharpness > best_sharp {
+                best_sharp = f.sharpness;
+                ref_idx = i;
+            }
+        }
+        let ref_f = &self.frames[ref_idx];
+
+        let mut shifts = vec![(0.0f32, 0.0f32); self.frames.len()];
+        for (i, f) in self.frames.iter().enumerate() {
+            if i != ref_idx {
+                shifts[i] = Self::estimate_subpixel_shift(ref_f, f, w, h);
+            }
+        }
+
+        #[inline(always)]
+        fn tone_refine_srgb(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+            // Hafif derin siyah tabanı + parlama omuzu (sütlü gri siyah ve patlamayı engeller)
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            let mut gain = 1.0f32;
+            if y < 38.0 {
+                let t = (38.0 - y) / 38.0;
+                gain = 1.0 - 0.14 * t * t;
+            } else if y > 218.0 {
+                let excess = y - 218.0;
+                let y_new = 218.0 + (36.0 * excess) / (36.0 + excess * 0.65);
+                gain = y_new / y.max(1.0);
+            }
+            (
+                (r * gain).clamp(0.0, 255.0),
+                (g * gain).clamp(0.0, 255.0),
+                (b * gain).clamp(0.0, 255.0),
+            )
+        }
+
+        let fuse_pixel = |ox: usize, oy: usize| -> (f32, f32, f32) {
+            let sx_base = ox as f32 * 0.5;
+            let sy_base = oy as f32 * 0.5;
+            let ref_rgb = Self::sample_bilinear(&ref_f.rgb, w, h, sx_base, sy_base);
+
+            let mut ar = ref_rgb[0] * 1.45;
+            let mut ag = ref_rgb[1] * 1.45;
+            let mut ab = ref_rgb[2] * 1.45;
+            let mut wsum = 1.45f32;
+
+            for (idx, cur_f) in self.frames.iter().enumerate() {
+                if idx == ref_idx {
+                    continue;
+                }
+                let (dx, dy) = shifts[idx];
+                let cx = sx_base + dx;
+                let cy = sy_base + dy;
+                if cx < 0.0 || cy < 0.0 || cx > (w - 1) as f32 || cy > (h - 1) as f32 {
+                    continue;
+                }
+
+                let c_rgb = Self::sample_bilinear(&cur_f.rgb, w, h, cx, cy);
+                let diff = (c_rgb[0] - ref_rgb[0]).abs()
+                    + (c_rgb[1] - ref_rgb[1]).abs() * 1.4
+                    + (c_rgb[2] - ref_rgb[2]).abs();
+
+                let frac_x = (cx - cx.round()).abs();
+                let frac_y = (cy - cy.round()).abs();
+                let sharp_bonus = 1.35 - 0.70 * (frac_x + frac_y);
+
+                let u = diff / 34.0;
+                let u2 = u * u;
+                let motion_w = 1.0 / (1.0 + u2 * u2);
+                let pw = motion_w * sharp_bonus.max(0.55);
+
+                if pw > 0.02 {
+                    ar += c_rgb[0] * pw;
+                    ag += c_rgb[1] * pw;
+                    ab += c_rgb[2] * pw;
+                    wsum += pw;
+                }
+            }
+
+            let inv = 1.0 / wsum;
+            tone_refine_srgb(ar * inv, ag * inv, ab * inv)
+        };
+
+        get_isp_pool().install(|| {
+            let (y_plane, vu_plane) = out_nv21.split_at_mut(y_len);
+
+            // Adım 1: 2x2 bloklar halinde Y + VU (NV21) paralel üretim (sıfır geçici tampon!)
+            y_plane
+                .par_chunks_mut(out_w * 2)
+                .zip(vu_plane.par_chunks_mut(out_w))
+                .enumerate()
+                .for_each(|(by, (y_pair, vu_row))| {
+                    let oy0 = by * 2;
+                    let oy1 = oy0 + 1;
+                    let (y_row0, y_row1) = y_pair.split_at_mut(out_w);
+
+                    for bx in 0..(out_w / 2) {
+                        let ox0 = bx * 2;
+                        let ox1 = ox0 + 1;
+
+                        let (r00, g00, b00) = fuse_pixel(ox0, oy0);
+                        let (r10, g10, b10) = fuse_pixel(ox1, oy0);
+                        let (r01, g01, b01) = fuse_pixel(ox0, oy1);
+                        let (r11, g11, b11) = fuse_pixel(ox1, oy1);
+
+                        y_row0[ox0] = (0.299 * r00 + 0.587 * g00 + 0.114 * b00).clamp(0.0, 255.0) as u8;
+                        y_row0[ox1] = (0.299 * r10 + 0.587 * g10 + 0.114 * b10).clamp(0.0, 255.0) as u8;
+                        y_row1[ox0] = (0.299 * r01 + 0.587 * g01 + 0.114 * b01).clamp(0.0, 255.0) as u8;
+                        y_row1[ox1] = (0.299 * r11 + 0.587 * g11 + 0.114 * b11).clamp(0.0, 255.0) as u8;
+
+                        // 2x2 blok ortalaması üzerinden BT.601 Full-Range NV21 (önce V, sonra U!)
+                        let ar = (r00 + r10 + r01 + r11) * 0.25;
+                        let ag = (g00 + g10 + g01 + g11) * 0.25;
+                        let ab = (b00 + b10 + b01 + b11) * 0.25;
+
+                        let v_val = (0.500000 * ar - 0.418688 * ag - 0.081312 * ab + 128.0).clamp(0.0, 255.0) as u8;
+                        let u_val = (-0.168736 * ar - 0.331264 * ag + 0.500000 * ab + 128.0).clamp(0.0, 255.0) as u8;
+                        vu_row[ox0] = v_val;
+                        vu_row[ox1] = u_val;
+                    }
+                });
+        });
+
+        // Adım 2: Yalnızca 5-satırlık (~40 KB!) kayan pencere ile sıfır-RAM Y-kanalı 2x mikro-netlik
+        if out_h >= 6 && out_w >= 6 {
+            let y_plane = &mut out_nv21[..y_len];
+            let mut ring: [Vec<u8>; 5] = [
+                y_plane[0..out_w].to_vec(),
+                y_plane[out_w..out_w * 2].to_vec(),
+                y_plane[out_w * 2..out_w * 3].to_vec(),
+                y_plane[out_w * 3..out_w * 4].to_vec(),
+                y_plane[out_w * 4..out_w * 5].to_vec(),
+            ];
+
+            for y in 2..(out_h - 2) {
+                let row_u = &ring[(y - 2) % 5];
+                let row_c = &ring[y % 5];
+                let row_d = &ring[(y + 2) % 5];
+                let dst = &mut y_plane[y * out_w..(y + 1) * out_w];
+
+                for x in 2..(out_w - 2) {
+                    let yc = row_c[x] as f32;
+                    let avg = 0.25 * (row_u[x] as f32 + row_d[x] as f32 + row_c[x - 2] as f32 + row_c[x + 2] as f32);
+                    let detail = yc - avg;
+                    let abs_d = detail.abs();
+                    if abs_d > 3.4 && abs_d < 32.0 && yc > 18.0 && yc < 242.0 {
+                        dst[x] = (yc + (detail * 0.34).clamp(-14.0, 14.0)).clamp(0.0, 255.0) as u8;
+                    }
+                }
+
+                // Bir sonraki y+3 satırını kopyala (sıfır ekstra bellek tahsisi)
+                if y + 3 < out_h {
+                    let slot = (y + 3) % 5;
+                    ring[slot].copy_from_slice(&y_plane[(y + 3) * out_w..(y + 4) * out_w]);
+                }
+            }
+        }
+
+        true
+    }
 }
