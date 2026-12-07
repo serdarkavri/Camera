@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz31"
+        private const val TAG = "M3eHardwareFaz32"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1061,7 +1061,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
         // Portre modunda Rust Anatomik Bokeh çalışsın; Fotoğraf/Gece/HDR'de ProVisual Extension kullan
         val candidates = when (photoSubMode) {
-            PhotoSubMode.NIGHT -> listOf(ExtensionMode.NIGHT, ExtensionMode.AUTO)
+            // FAZ 32: Gece modu kendi 8-kare Night Sight motorunu kullandığı için ağır OEM NIGHT extension bağlanmaz (hızlı unbind!)
+            PhotoSubMode.NIGHT -> emptyList()
             PhotoSubMode.HDR -> listOf(ExtensionMode.HDR, ExtensionMode.AUTO)
             PhotoSubMode.PHOTO -> listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
             PhotoSubMode.PORTRAIT -> if (isFront) listOf(ExtensionMode.AUTO) else emptyList()
@@ -2435,51 +2436,83 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         statusText.text = "$uiTitle • Hazırlanıyor..."
 
         fun startBurstNow() {
-            // Camera2 yüksek hızlı YUV burst oturumu için CameraX'i geçici serbest bırak
+            // FAZ 32: CameraX'i serbest bırakıp HAL kapanışı için 180ms bekledikten sonra Camera2 Burst'ü aç
             cameraProvider?.unbindAll()
-            processingExecutor.execute {
-                val res = BurstMfnrCamera2Capture.captureYuvBurstAndMergeBlocking(
-                    context = this,
-                    isFront = isFront,
-                    frameCount = frameCount,
-                    rustMode = rustMode,
-                    zoomRatio = zoom,
-                    displaySurfaceRotation = rot,
-                    frontMirror = mirror,
-                    jpegQuality = quality,
-                    isSelfieLightActive = (useSelfieLight && isFront),
-                    isLowLight = isLowLightScene,
-                    settings = settings,
-                    onProgress = { done, total ->
-                        runOnUiThread {
-                            shutterRing.updateCaptureProgress(done.toFloat() / total.toFloat())
-                            statusText.text = "$uiTitle • ($done/$total)"
+            mainHandler.postDelayed({
+                processingExecutor.execute {
+                    val res = BurstMfnrCamera2Capture.captureYuvBurstAndMergeBlocking(
+                        context = this,
+                        isFront = isFront,
+                        frameCount = frameCount,
+                        rustMode = rustMode,
+                        zoomRatio = zoom,
+                        displaySurfaceRotation = rot,
+                        frontMirror = mirror,
+                        jpegQuality = quality,
+                        isSelfieLightActive = (useSelfieLight && isFront),
+                        isLowLight = isLowLightScene,
+                        settings = settings,
+                        onProgress = { done, total ->
+                            runOnUiThread {
+                                shutterRing.updateCaptureProgress(done.toFloat() / total.toFloat())
+                                statusText.text = "$uiTitle • ($done/$total)"
+                            }
+                        },
+                        onProcessingStart = {
+                            runOnUiThread {
+                                deactivateSelfieIllumination()
+                                shutterRing.startProcessingSpin()
+                                statusText.text = "Rust $frameCount-Kare YUV İşleniyor..."
+                            }
                         }
-                    },
-                    onProcessingStart = {
+                    )
+
+                    res.onSuccess { jpegBytes ->
+                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        saveJpegBytesToGallery(jpegBytes, "${prefix}_$ts.jpg", uiTitle)
+                        runOnUiThread { bindCurrentMode() }
+                    }.onFailure { err ->
+                        Log.e(TAG, "YUV Burst MFNR başarısız", err)
+                        val errMsg = err.message ?: err.javaClass.simpleName
                         runOnUiThread {
                             deactivateSelfieIllumination()
-                            shutterRing.startProcessingSpin()
-                            statusText.text = "Rust $frameCount-Kare YUV İşleniyor..."
+                            isCapturingPhoto = false
+                            shutterRing.stopAndHide()
+                            shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                            bindCurrentMode()
+                            if (rustMode == RustComputationalBridge.MODE_NIGHT_HDR ||
+                                rustMode == RustComputationalBridge.MODE_SELFIE_NIGHT
+                            ) {
+                                // Yedek 4-Kare CameraX Night Sight: Gece modu ASLA boşa düşmez!
+                                Toast.makeText(
+                                    this@HardwareAutoCameraActivity,
+                                    "Night Sight yedek moda geçiyor ($errMsg)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                mainHandler.postDelayed({
+                                    if (!isFinishing && !isDestroyed && !isCapturingPhoto) {
+                                        captureRustMultiFrameFusion(
+                                            evSchedule = listOf(1.5f, 1.5f, 1.5f, -1.0f),
+                                            rustMode = rustMode,
+                                            prefix = prefix,
+                                            uiTitle = "Night Sight Yedek",
+                                            useGyroWait = !isFront,
+                                            useSelfieLight = (useSelfieLight && isFront)
+                                        )
+                                    }
+                                }, 260L)
+                            } else {
+                                Toast.makeText(
+                                    this@HardwareAutoCameraActivity,
+                                    "Burst hatası: $errMsg",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                statusText.text = "Burst hatası: $errMsg"
+                            }
                         }
                     }
-                )
-
-                res.onSuccess { jpegBytes ->
-                    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                    saveJpegBytesToGallery(jpegBytes, "${prefix}_$ts.jpg", uiTitle)
-                }.onFailure { err ->
-                    Log.e(TAG, "YUV Burst MFNR başarısız", err)
-                    runOnUiThread {
-                        deactivateSelfieIllumination()
-                        isCapturingPhoto = false
-                        shutterRing.stopAndHide()
-                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
-                        statusText.text = "Burst hatası: ${err.message}"
-                    }
                 }
-                runOnUiThread { bindCurrentMode() }
-            }
+            }, 180L)
         }
 
         if (useSelfieLight && isFront) {

@@ -42,7 +42,7 @@ import kotlin.math.roundToInt
  * - Selfie Işığı aktifken otomatik `-0.20 EV` pozlama koruması ile yüz patlamasını önler.
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2Faz31"
+    private const val TAG = "BurstMfnrCam2Faz32"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -179,43 +179,66 @@ object BurstMfnrCamera2Capture {
         val thread = HandlerThread("BurstStillCam2Thread").apply { start() }
         val handler = Handler(thread.looper)
 
-        val openLatch = CountDownLatch(1)
         val deviceRef = AtomicReference<CameraDevice?>()
         val sessionRef = AtomicReference<CameraCaptureSession?>()
         val prevReaderRef = AtomicReference<ImageReader?>()
         val burstReaderRef = AtomicReference<ImageReader?>()
         val errorRef = AtomicReference<String?>()
+        val openErrCodeRef = AtomicInteger(0)
         val rustHandleRef = AtomicLong(0L)
 
         try {
             settings?.let { RootPrivilegedCameraBridge.acquireOryonPerformanceBoost(it) }
-            cm.openCamera(
-                camId,
-                object : CameraDevice.StateCallback() {
-                    override fun onOpened(camera: CameraDevice) {
-                        deviceRef.set(camera)
-                        openLatch.countDown()
-                    }
 
-                    override fun onDisconnected(camera: CameraDevice) {
-                        camera.close()
-                        errorRef.set("Kamera bağlantısı kesildi")
-                        openLatch.countDown()
-                    }
+            // FAZ 32: CameraX unbindAll() asenkron kapanış yarışını önlemek için 3 denemeli güvenli openCamera
+            var openedDevice: CameraDevice? = null
+            for (attempt in 0 until 3) {
+                if (attempt > 0) {
+                    try { Thread.sleep(240L * attempt) } catch (_: InterruptedException) {}
+                }
+                errorRef.set(null)
+                openErrCodeRef.set(0)
+                val openLatch = CountDownLatch(1)
+                cm.openCamera(
+                    camId,
+                    object : CameraDevice.StateCallback() {
+                        override fun onOpened(camera: CameraDevice) {
+                            deviceRef.set(camera)
+                            openLatch.countDown()
+                        }
 
-                    override fun onError(camera: CameraDevice, error: Int) {
-                        camera.close()
-                        errorRef.set("Kamera açma hatası ($error)")
-                        openLatch.countDown()
-                    }
-                },
-                handler
-            )
+                        override fun onDisconnected(camera: CameraDevice) {
+                            camera.close()
+                            errorRef.set("Kamera bağlantısı kesildi")
+                            openLatch.countDown()
+                        }
 
-            if (!openLatch.await(4000, TimeUnit.MILLISECONDS)) {
-                return Result.failure(IllegalStateException("Burst kamera zaman aşımı"))
+                        override fun onError(camera: CameraDevice, error: Int) {
+                            camera.close()
+                            openErrCodeRef.set(error)
+                            errorRef.set("Kamera açma hatası ($error)")
+                            openLatch.countDown()
+                        }
+                    },
+                    handler
+                )
+
+                if (!openLatch.await(3500, TimeUnit.MILLISECONDS)) {
+                    errorRef.set("Burst kamera zaman aşımı")
+                    break
+                }
+                openedDevice = deviceRef.get()
+                if (openedDevice != null) break
+                val errCode = openErrCodeRef.get()
+                if (errCode != CameraDevice.StateCallback.ERROR_CAMERA_IN_USE &&
+                    errCode != CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE
+                ) {
+                    break
+                }
+                Log.w(TAG, "openCamera meşgul ($errCode), yeniden deneniyor (${attempt + 1}/3)")
             }
-            val device = deviceRef.get()
+
+            val device = openedDevice
                 ?: return Result.failure(IllegalStateException(errorRef.get() ?: "Kamera açılamadı"))
 
             val initialHandle = RustComputationalBridge.nightCreateSession(size.width, size.height)
@@ -234,9 +257,11 @@ object BurstMfnrCamera2Capture {
 
             val totalTarget = frameCount.coerceIn(4, 8)
             val framesReceived = AtomicInteger(0)
-            val burstDoneLatch = CountDownLatch(1)
+            val burstDoneLatchRef = AtomicReference(CountDownLatch(1))
+            val activeTargetRef = AtomicInteger(totalTarget)
+            val manualBracketActive = AtomicBoolean(false)
 
-            val bReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
+            val bReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 6)
             burstReaderRef.set(bReader)
             val burstSurface: Surface = bReader.surface
 
@@ -253,7 +278,8 @@ object BurstMfnrCamera2Capture {
                         uBuf.rewind()
                         vBuf.rewind()
                         val frameIdx = framesReceived.get()
-                        val frameEvTag = if (isNightMode && totalTarget >= 6 && frameIdx >= totalTarget - 2) {
+                        val curTarget = activeTargetRef.get()
+                        val frameEvTag = if (manualBracketActive.get() && isNightMode && curTarget >= 6 && frameIdx >= curTarget - 2) {
                             -2.5f
                         } else {
                             0.0f
@@ -271,9 +297,9 @@ object BurstMfnrCamera2Capture {
                         )
                         if (ok) {
                             val done = framesReceived.incrementAndGet()
-                            onProgress(done, totalTarget)
-                            if (done >= totalTarget) {
-                                burstDoneLatch.countDown()
+                            onProgress(done, curTarget)
+                            if (done >= curTarget) {
+                                burstDoneLatchRef.get()?.countDown()
                             }
                         }
                     }
@@ -284,52 +310,65 @@ object BurstMfnrCamera2Capture {
                 }
             }, handler)
 
-            val sessionLatch = CountDownLatch(1)
-            val stateCb = object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(s: CameraCaptureSession) {
-                    sessionRef.set(s)
-                    sessionLatch.countDown()
-                }
-
-                override fun onConfigureFailed(s: CameraCaptureSession) {
-                    errorRef.set("Burst oturumu yapılandırılamadı")
-                    sessionLatch.countDown()
-                }
-            }
-
             val surfaces = listOf(previewSurface, burstSurface)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val configs = surfaces.map { OutputConfiguration(it) }
-                val sessConfig = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
-                    configs,
-                    { runnable -> handler.post(runnable) },
-                    stateCb
-                )
-                settings?.let { st ->
-                    SamsungVendorTagEngine.buildSessionParameters(
-                        context = context,
-                        settings = st,
-                        device = device,
-                        cameraId = camId,
-                        isVideo = false,
-                        isNight = (rustMode == RustComputationalBridge.MODE_NIGHT_HDR ||
-                            rustMode == RustComputationalBridge.MODE_SELFIE_NIGHT ||
-                            isLowLight)
-                    )?.let { sessionParams ->
-                        sessConfig.setSessionParameters(sessionParams)
+
+            fun openBurstSession(withSessionParams: Boolean): CameraCaptureSession? {
+                sessionRef.set(null)
+                errorRef.set(null)
+                val latch = CountDownLatch(1)
+                val cb = object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        sessionRef.set(s)
+                        latch.countDown()
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        errorRef.set("Burst oturumu yapılandırılamadı")
+                        latch.countDown()
                     }
                 }
-                device.createCaptureSession(sessConfig)
-            } else {
-                @Suppress("DEPRECATION")
-                device.createCaptureSession(surfaces, stateCb, handler)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val configs = surfaces.map { OutputConfiguration(it) }
+                    val sessConfig = SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR,
+                        configs,
+                        { runnable -> handler.post(runnable) },
+                        cb
+                    )
+                    if (withSessionParams) {
+                        settings?.let { st ->
+                            SamsungVendorTagEngine.buildSessionParameters(
+                                context = context,
+                                settings = st,
+                                device = device,
+                                cameraId = camId,
+                                isVideo = false,
+                                isNight = (rustMode == RustComputationalBridge.MODE_NIGHT_HDR ||
+                                    rustMode == RustComputationalBridge.MODE_SELFIE_NIGHT ||
+                                    isLowLight)
+                            )?.let { sessionParams ->
+                                sessConfig.setSessionParameters(sessionParams)
+                            }
+                        }
+                    }
+                    device.createCaptureSession(sessConfig)
+                } else {
+                    @Suppress("DEPRECATION")
+                    device.createCaptureSession(surfaces, cb, handler)
+                }
+                if (!latch.await(4000, TimeUnit.MILLISECONDS)) {
+                    errorRef.set("Burst oturumu zaman aşımı")
+                    return null
+                }
+                return sessionRef.get()
             }
 
-            if (!sessionLatch.await(4000, TimeUnit.MILLISECONDS)) {
-                return Result.failure(IllegalStateException("Burst oturumu zaman aşımı"))
-            }
-            val session = sessionRef.get()
+            // FAZ 32: Önce Faz 29 sessionParameters (MCTF 3DNR) ile dene; HAL reddederse temiz oturumla anında yeniden kur!
+            val session = openBurstSession(withSessionParams = true)
+                ?: run {
+                    Log.w(TAG, "sessionParameters ile oturum reddedildi, standart oturuma geçiliyor")
+                    openBurstSession(withSessionParams = false)
+                }
                 ?: return Result.failure(IllegalStateException(errorRef.get() ?: "Oturum kurulamadı"))
 
             val clampedZoom = zoomRatio.coerceIn(minZoom, maxZoom)
@@ -464,6 +503,9 @@ object BurstMfnrCamera2Capture {
                 }
             }.build()
 
+            // FAZ 32 KRİTİK: Önizleme repeating akışını burst öncesi durdur (AE/AF döngüsü uzun pozlamayla çakışmasın!)
+            try { session.stopRepeating() } catch (_: Exception) {}
+
             val eRange = expTimeRange
             val iRange = isoRange
             val useNightLongExposure = (isNightMode &&
@@ -472,7 +514,20 @@ object BurstMfnrCamera2Capture {
                 eRange != null &&
                 iRange != null)
 
-            val burstList = if (useNightLongExposure && eRange != null && iRange != null) {
+            val burstFailCount = AtomicInteger(0)
+            val burstCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: android.hardware.camera2.CaptureFailure
+                ) {
+                    val f = burstFailCount.incrementAndGet()
+                    Log.w(TAG, "Burst kare hatası #$f: reason=${failure.reason}")
+                }
+            }
+
+            if (useNightLongExposure && eRange != null && iRange != null) {
+                manualBracketActive.set(true)
                 val baseExp = lastExpNsRef.get().takeIf { it > 0L } ?: 33_000_000L
                 val baseIso = lastIsoRef.get().takeIf { it > 0 } ?: 800
                 val lockedFocusDist = lastFocusDistRef.get()
@@ -492,18 +547,28 @@ object BurstMfnrCamera2Capture {
                     .coerceIn(eRange.lower, eRange.upper)
                 val targetShortIso = baseIso.coerceIn(iRange.lower, iRange.upper)
 
+                // FAZ 32: Temiz Manuel 3A — CONTROL_MODE_AUTO + SCENE_MODE_DISABLED (FACE_PRIORITY ile çakışmaz!)
                 fun buildNightBracketReq(expNs: Long, isoVal: Int): CaptureRequest {
                     return device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(burstSurface)
-                        applyCommon3A(this)
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                         set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                         set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
-                        set(CaptureRequest.SENSOR_FRAME_DURATION, expNs + 2_000_000L)
+                        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AWB_LOCK, true)
                         if (supportsAf && lockedFocusDist != null && lockedFocusDist > 0f) {
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                             set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDist)
+                        } else {
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                        }
+                        if (supportsOis) {
+                            set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                        }
+                        if (!isFront && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
                         }
                         set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                         set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
@@ -514,16 +579,6 @@ object BurstMfnrCamera2Capture {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                             set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
                         }
-                        settings?.let { st ->
-                            SamsungVendorTagEngine.applyToCamera2Builder(
-                                context = context,
-                                settings = st,
-                                cameraId = camId,
-                                builder = this,
-                                isVideo = false,
-                                isNight = true
-                            )
-                        }
                     }.build()
                 }
 
@@ -532,13 +587,30 @@ object BurstMfnrCamera2Capture {
                 val shortCount = if (totalTarget >= 6) 2 else 1
                 val longCount = (totalTarget - shortCount).coerceAtLeast(2)
                 Log.i(TAG, "Night Sight Bracket: ${longCount}x (${targetLongExp / 1_000_000L}ms ISO $targetLongIso) + ${shortCount}x (${targetShortExp / 1_000_000L}ms ISO $targetShortIso)")
-                List(longCount) { longReq } + List(shortCount) { shortReq }
-            } else {
-                List(totalTarget) { burstReq }
-            }
-            session.captureBurst(burstList, null, handler)
+                val manualList = List(longCount) { longReq } + List(shortCount) { shortReq }
 
-            burstDoneLatch.await(4500, TimeUnit.MILLISECONDS)
+                try {
+                    session.captureBurst(manualList, burstCallback, handler)
+                    burstDoneLatchRef.get().await(8500, TimeUnit.MILLISECONDS)
+                } catch (manualErr: Exception) {
+                    Log.w(TAG, "Manuel Night Sight burst reddedildi, Auto-AE +2EV yedeğe geçiliyor", manualErr)
+                }
+
+                // Manuel uzun pozlama HAL tarafından reddedildiyse (< 2 kare) aynı oturumda anında Auto-AE +2.0 EV burst!
+                if (framesReceived.get() < 2) {
+                    Log.w(TAG, "Manuel burst ${framesReceived.get()} kare döndürdü, Auto-AE +2.0 EV burst başlatılıyor")
+                    manualBracketActive.set(false)
+                    val remaining = 6
+                    activeTargetRef.set(framesReceived.get() + remaining)
+                    burstDoneLatchRef.set(CountDownLatch(1))
+                    session.captureBurst(List(remaining) { burstReq }, burstCallback, handler)
+                    burstDoneLatchRef.get().await(6000, TimeUnit.MILLISECONDS)
+                }
+            } else {
+                manualBracketActive.set(false)
+                session.captureBurst(List(totalTarget) { burstReq }, burstCallback, handler)
+                burstDoneLatchRef.get().await(6500, TimeUnit.MILLISECONDS)
+            }
 
             try { session.stopRepeating() } catch (_: Exception) {}
             try { session.close() } catch (_: Exception) {}
