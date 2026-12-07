@@ -215,11 +215,13 @@ object BurstMfnrCamera2Capture {
                 return Result.failure(IllegalStateException("Rust MFNR oturumu açılamadı"))
             }
 
-            previewReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
+            val pReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
                 setOnImageAvailableListener({ r ->
                     try { r.acquireLatestImage()?.close() } catch (_: Exception) {}
                 }, handler)
             }
+            previewReader = pReader
+            val previewSurface = pReader.surface
 
             val framesReceived = AtomicInteger(0)
             val burstDoneLatch = CountDownLatch(1)
@@ -278,7 +280,7 @@ object BurstMfnrCamera2Capture {
                 }
             }
 
-            val surfaces = listOf(previewReader.surface, burstReader.surface)
+            val surfaces = listOf(previewSurface, burstReader.surface)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val configs = surfaces.map { OutputConfiguration(it) }
                 val sessConfig = SessionConfiguration(
@@ -341,7 +343,7 @@ object BurstMfnrCamera2Capture {
             //    Önce repeating preview başlatılır; 3. karede `CONTROL_AF_TRIGGER_START` ateşlenip
             //    lensin yüz/objeye kesin netleşmesi (`FOCUSED_LOCKED` / `PASSIVE_FOCUSED`) beklenir!
             val warmupReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewReader.surface)
+                addTarget(previewSurface)
                 applyCommon3A(this)
             }.build()
 
@@ -364,7 +366,7 @@ object BurstMfnrCamera2Capture {
                     if (supportsAf && n == 3 && afTriggered.compareAndSet(false, true)) {
                         try {
                             val afTriggerReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                addTarget(previewReader.surface)
+                                addTarget(previewSurface)
                                 applyCommon3A(this)
                                 set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                             }.build()
@@ -425,9 +427,9 @@ object BurstMfnrCamera2Capture {
             session = null
             try { device.close() } catch (_: Exception) {}
             deviceRef.set(null)
-            try { previewReader.close() } catch (_: Exception) {}
+            try { previewReader?.close() } catch (_: Exception) {}
             previewReader = null
-            try { burstReader.close() } catch (_: Exception) {}
+            try { burstReader?.close() } catch (_: Exception) {}
             burstReader = null
 
             val got = framesReceived.get()
