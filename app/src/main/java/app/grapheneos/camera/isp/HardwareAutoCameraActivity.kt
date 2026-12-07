@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz32"
+        private const val TAG = "M3eHardwareFaz33"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1609,10 +1609,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         val engineTag = when {
             isVideoMode -> "${if (use4kVideo) "4K" else "1080p"} ${selectedFps}fps${if (activeVideoIsHdr10) " HDR10" else " 3DNR"} • ${audioFocusProfile.shortLabel}"
-            settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
             photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Night Sight HDR+"
+            settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
             selectedZoom >= 2.5f -> "Fotoğraf • ${String.format(Locale.US, "%.0fx", selectedZoom)} Optik Pro Detay"
@@ -2492,7 +2492,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 mainHandler.postDelayed({
                                     if (!isFinishing && !isDestroyed && !isCapturingPhoto) {
                                         captureRustMultiFrameFusion(
-                                            evSchedule = listOf(1.5f, 1.5f, 1.5f, -1.0f),
+                                            evSchedule = listOf(0.8f, 0.8f, 0.8f, -1.5f),
                                             rustMode = rustMode,
                                             prefix = prefix,
                                             uiTitle = "Night Sight Yedek",

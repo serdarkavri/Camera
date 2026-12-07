@@ -853,8 +853,8 @@ impl NightSession {
             let is_clean_yuv_burst = self.frames.len() >= 5;
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
                 match mode {
-                    0 => (0.35 + 4.45 * scene_darkness, 0.66f32, 0.000f32, 0.0003f32, 0.16f32), // Night Sight Arka (1.35x .. 5.8x)
-                    3 => (0.25 + 3.10 * scene_darkness, 0.70f32, 0.000f32, 0.0004f32, 0.14f32), // Night Sight Selfie (1.25x .. 4.35x)
+                    0 => (0.30 + 4.30 * scene_darkness, 0.66f32, 0.000f32, 0.0003f32, 0.22f32), // Night Sight Arka (1.30x .. 5.6x, keskin mikro-detay)
+                    3 => (0.22 + 3.00 * scene_darkness, 0.70f32, 0.000f32, 0.0004f32, 0.16f32), // Night Sight Selfie (1.22x .. 4.22x)
                     4 => (0.00f32, 0.88f32, 0.000f32, 0.0030f32, 0.08f32),
                     _ => (0.06f32, 0.82f32, 0.000f32, 0.0030f32, 0.12f32),
                 }
@@ -959,8 +959,10 @@ impl NightSession {
                         let mut mb = b * sc;
 
                         let max_c = mr.max(mg).max(mb);
-                        if max_c > 0.96 {
-                            let desat = smoothstep(0.96, 1.60, max_c) * 0.18;
+                        let hi_desat_start = if is_night_mode { 0.82 } else { 0.96 };
+                        if max_c > hi_desat_start {
+                            let desat_max = if is_night_mode { 0.38 } else { 0.18 };
+                            let desat = smoothstep(hi_desat_start, 1.48, max_c) * desat_max;
                             let ym = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
                             mr = mr * (1.0 - desat) + ym * desat;
                             mg = mg * (1.0 - desat) + ym * desat;
@@ -1066,17 +1068,27 @@ impl NightSession {
                         let detail = y_c - avg4;
                         let abs_d = detail.abs();
 
+                        let edge_thresh = if is_night_mode {
+                            if is_clean_yuv_burst { 3.6 } else { 4.2 }
+                        } else if is_clean_yuv_burst {
+                            5.5
+                        } else {
+                            4.5
+                        };
                         let sharp_y = if do_dark_cloth_clean {
                             let cloth_w = ((72.0 - y_c) / 56.0).clamp(0.0, 1.0) * 0.62;
                             (y_c * (1.0 - cloth_w) + (acc_bilat / wy_s) * cloth_w).clamp(0.0, 255.0)
-                        } else if abs_d > (if is_clean_yuv_burst { 5.5 } else { 4.5 }) && abs_d < 28.0 && y_c > 24.0 && y_c < 236.0 {
-                            (y_c + (detail * detail_gain).clamp(-6.0, 6.0)).clamp(0.0, 255.0)
+                        } else if abs_d > edge_thresh && abs_d < 30.0 && y_c > 22.0 && y_c < 238.0 {
+                            (y_c + (detail * detail_gain).clamp(-7.5, 7.5)).clamp(0.0, 255.0)
                         } else {
                             y_c
                         };
 
                         let sat = if is_clean_yuv_burst && mode == 4 {
                             1.00
+                        } else if is_night_mode && sharp_y < 36.0 && skin_w < 0.25 {
+                            // FAZ 33: Derin gölgelerdeki yüksek-ISO mor/eflatun renk sapmasını nötrler (siyah ahşap/kumaş)
+                            0.76 + 0.24 * smoothstep(10.0, 36.0, sharp_y)
                         } else if sharp_y < 14.0 {
                             0.95
                         } else if skin_w > 0.45 {
