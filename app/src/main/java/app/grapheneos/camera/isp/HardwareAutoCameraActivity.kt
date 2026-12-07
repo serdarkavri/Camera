@@ -100,7 +100,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz17"
+        private const val TAG = "M3eHardwareFaz18"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1127,7 +1127,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 CaptureRequest.STATISTICS_FACE_DETECT_MODE,
                 faceSupport.faceDetectMode
             )
-            if (!isVideoMode && faceSupport.supportsFacePriorityScene) {
+            // Arka kamerada Face-Priority sahne modu kullan; ön kamerada CONTROL_MODE_AUTO ile
+            // vizör ve çekilen fotoğrafın renk/cilt tonu birebir (1:1) aynı tutulur!
+            if (!isVideoMode && lensFacing == CameraSelector.LENS_FACING_BACK && faceSupport.supportsFacePriorityScene) {
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_MODE,
                     CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
@@ -1140,7 +1142,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
         previewExt.setCaptureRequestOption(
             CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
         )
         if (lensFacing == CameraSelector.LENS_FACING_BACK) {
             previewExt.setCaptureRequestOption(
@@ -1307,7 +1309,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         CaptureRequest.STATISTICS_FACE_DETECT_MODE,
                         faceSupport.faceDetectMode
                     )
-                    if (faceSupport.supportsFacePriorityScene) {
+                    if (lensFacing == CameraSelector.LENS_FACING_BACK && faceSupport.supportsFacePriorityScene) {
                         capExt.setCaptureRequestOption(
                             CaptureRequest.CONTROL_MODE,
                             CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
@@ -1315,6 +1317,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         capExt.setCaptureRequestOption(
                             CaptureRequest.CONTROL_SCENE_MODE,
                             CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY
+                        )
+                    } else if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_MODE,
+                            CaptureRequest.CONTROL_MODE_AUTO
                         )
                     }
                 }
@@ -1451,7 +1458,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             selectedZoom >= 1.8f -> "Fotoğraf • 2x ProVisual"
             resolutionTier == ResolutionTier.MP_200 -> if (native200MpSpec != null) "200MP • Sensör Ultra-HD" else "200MP→48MP • Rust MFSR"
             resolutionTier == ResolutionTier.MP_50 -> if (native50MpSpec != null) "50MP • Sensör HD" else "50MP • Rust 4-Kare MFSR"
-            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontNaturalSkinRefine -> "Ön Kamera • 12MP Doğal Doku"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.frontNaturalSkinRefine -> "Ön Kamera • 12MP Mikro-Halka"
+            lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön Kamera • 12MP ProVisual"
             else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual"
         }
         statusText.text = engineTag

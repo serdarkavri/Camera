@@ -421,8 +421,8 @@ object M3eSettingsSheet {
         ) { settings.audioFocusProfile = it }
 
         addToggleRow(
-            title = "Ön Kamera Doğal Cilt & Doku (Rust)",
-            subtitle = "Sıfır plastik: aşırı keskin sakal/gözenek halkasını ve gölge renk lekelerini temizler",
+            title = "Ön Kamera Mikro-Halka Yumuşatma (Rust)",
+            subtitle = "Kapalıyken vizörle 1:1 aynı ProVisual renk ve sıfır çift-JPEG; açıksa yalnız sert 1px halkaları yumuşatır",
             initial = settings.frontNaturalSkinRefine
         ) { settings.frontNaturalSkinRefine = it }
 

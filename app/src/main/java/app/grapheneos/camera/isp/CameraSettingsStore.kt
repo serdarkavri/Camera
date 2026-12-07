@@ -15,10 +15,10 @@ class CameraSettingsStore(context: Context) {
 
     init {
         // Faz 16 kurulduğunda eski üst üste binen bozuk ayarları tek seferlik kusursuz varsayılanlara geçir
-        if (prefs.getInt("settings_schema_version", 0) < 17) {
+        if (prefs.getInt("settings_schema_version", 0) < 18) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 17)
+                .putInt("settings_schema_version", 18)
                 .apply()
         }
     }
@@ -136,7 +136,7 @@ class CameraSettingsStore(context: Context) {
 
     // --- 7. Faz 17 Ön Kamera Doğal Cilt Dokusu & Zengin SDR Video ---
     var frontNaturalSkinRefine: Boolean
-        get() = prefs.getBoolean("front_natural_skin", true) // Varsayılan AÇIK: pürüzlü aşırı keskinliği ve renk lekesini temizler
+        get() = prefs.getBoolean("front_natural_skin", false) // Varsayılan KAPALI: vizörle 1:1 birebir ProVisual renk & sıfır çift-JPEG!
         set(v) = prefs.edit().putBoolean("front_natural_skin", v).apply()
 
     var frontVideoHdr10: Boolean
@@ -148,7 +148,7 @@ class CameraSettingsStore(context: Context) {
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 17)
+            .putInt("settings_schema_version", 18)
             .apply()
     }
 }
