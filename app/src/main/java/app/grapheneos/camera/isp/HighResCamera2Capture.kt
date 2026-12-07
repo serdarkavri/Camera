@@ -27,9 +27,10 @@ import kotlin.math.abs
  * Samsung Galaxy S25 Ultra (ISOCELL HP2 200MP) üzerinde Android 12+ ULTRA_HIGH_RESOLUTION_SENSOR
  * (`SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION` + `SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION`)
  * yeteneklerini sorgular ve donanım izin veriyorsa gerçek 50MP / 200MP JPEG kare yakalar.
+ * Faz 28: Root + Aux Whitelist ile açılan gizli fiziksel sensörleri tarar ve SamsungVendorTagEngine uygular.
  */
 object HighResCamera2Capture {
-    private const val TAG = "HighResCam2"
+    private const val TAG = "HighResCam2Faz28"
 
     data class HighResSpec(
         val cameraId: String,
@@ -40,10 +41,6 @@ object HighResCamera2Capture {
         val megapixels: Double get() = (size.width.toLong() * size.height.toLong()) / 1_000_000.0
     }
 
-    /**
-     * Arka kameraların hem standart hem de `MAXIMUM_RESOLUTION` (API 31+) haritalarını tarar.
-     * En yakın gerçek yüksek çözünürlüklü sensör boyutunu (minRequiredPixels üzeri) döndürür.
-     */
     fun findNativeHighResSpec(
         context: Context,
         targetPixels: Long,
@@ -54,7 +51,6 @@ object HighResCamera2Capture {
             var bestSpec: HighResSpec? = null
             var bestDiff = Long.MAX_VALUE
 
-            // Hem mantıksal ID'leri hem de içlerindeki tüm fiziksel sensör ID'lerini (API 28+) topla
             val candidateIds = LinkedHashSet<String>()
             for (id in cm.cameraIdList) {
                 candidateIds.add(id)
@@ -75,7 +71,6 @@ object HighResCamera2Capture {
                 if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
                 val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
-                // 1) Standart harita
                 val stdMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 stdMap?.getOutputSizes(ImageFormat.JPEG)?.forEach { s ->
                     val px = s.width.toLong() * s.height.toLong()
@@ -88,7 +83,6 @@ object HighResCamera2Capture {
                     }
                 }
 
-                // 2) Android 12+ MAXIMUM_RESOLUTION haritası (50MP / 200MP ultra yüksek çözünürlük sensörü)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val maxMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
                     maxMap?.getOutputSizes(ImageFormat.JPEG)?.forEach { s ->
@@ -117,17 +111,13 @@ object HighResCamera2Capture {
         }
     }
 
-    /**
-     * Doğrudan Camera2 üzerinden `SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION` ile tek seferde
-     * yüksek çözünürlüklü JPEG baytlarını yakalar (Bitmap decode etmez -> sıfır OOM!).
-     * Çağıran arka plan iş parçacığında çalışmalıdır ve CameraX öncesinde unbind edilmiş olmalıdır.
-     */
     @SuppressLint("MissingPermission")
     fun captureSingleJpegBlocking(
         context: Context,
         spec: HighResSpec,
         displaySurfaceRotation: Int,
-        jpegQuality: Int
+        jpegQuality: Int,
+        settings: CameraSettingsStore? = null
     ): Result<ByteArray> {
         val thread = HandlerThread("HighResCam2Thread").apply { start() }
         val handler = Handler(thread.looper)
@@ -135,12 +125,12 @@ object HighResCamera2Capture {
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val openLatch = CountDownLatch(1)
         val deviceRef = AtomicReference<CameraDevice?>()
+        val sessionRef = AtomicReference<CameraCaptureSession?>()
+        val readerRef = AtomicReference<ImageReader?>()
         val errorRef = AtomicReference<String?>()
 
-        var imageReader: ImageReader? = null
-        var session: CameraCaptureSession? = null
-
         try {
+            settings?.let { RootPrivilegedCameraBridge.acquireOryonPerformanceBoost(it) }
             cm.openCamera(
                 spec.cameraId,
                 object : CameraDevice.StateCallback() {
@@ -173,9 +163,12 @@ object HighResCamera2Capture {
             val jpegBytesRef = AtomicReference<ByteArray?>()
             val imageLatch = CountDownLatch(1)
 
-            imageReader = ImageReader.newInstance(spec.size.width, spec.size.height, ImageFormat.JPEG, 2)
-            imageReader.setOnImageAvailableListener({ reader ->
-                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val reader = ImageReader.newInstance(spec.size.width, spec.size.height, ImageFormat.JPEG, 2)
+            readerRef.set(reader)
+            val targetSurface: Surface = reader.surface
+
+            reader.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                 try {
                     val buf = img.planes[0].buffer
                     val data = ByteArray(buf.remaining())
@@ -188,8 +181,6 @@ object HighResCamera2Capture {
             }, handler)
 
             val sessionLatch = CountDownLatch(1)
-            val sessionRef = AtomicReference<CameraCaptureSession?>()
-
             val stateCb = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     sessionRef.set(s)
@@ -203,7 +194,7 @@ object HighResCamera2Capture {
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val outConfig = OutputConfiguration(imageReader.surface)
+                val outConfig = OutputConfiguration(targetSurface)
                 val sessConfig = SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR,
                     listOf(outConfig),
@@ -213,13 +204,13 @@ object HighResCamera2Capture {
                 device.createCaptureSession(sessConfig)
             } else {
                 @Suppress("DEPRECATION")
-                device.createCaptureSession(listOf(imageReader.surface), stateCb, handler)
+                device.createCaptureSession(listOf(targetSurface), stateCb, handler)
             }
 
             if (!sessionLatch.await(4000, TimeUnit.MILLISECONDS)) {
                 return Result.failure(IllegalStateException("Oturum zaman aşımı"))
             }
-            session = sessionRef.get()
+            val session = sessionRef.get()
                 ?: return Result.failure(IllegalStateException(errorRef.get() ?: "Oturum kurulamadı"))
 
             val deviceDeg = when (displaySurfaceRotation) {
@@ -231,7 +222,7 @@ object HighResCamera2Capture {
             val jpegOrientation = (spec.sensorOrientation - deviceDeg + 360) % 360
 
             val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(imageReader.surface)
+                addTarget(targetSurface)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -245,6 +236,16 @@ object HighResCamera2Capture {
                     set(
                         CaptureRequest.SENSOR_PIXEL_MODE,
                         CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
+                    )
+                }
+                settings?.let { st ->
+                    SamsungVendorTagEngine.applyToCamera2Builder(
+                        context = context,
+                        settings = st,
+                        cameraId = spec.cameraId,
+                        builder = this,
+                        isVideo = false,
+                        isNight = false
                     )
                 }
             }
@@ -273,9 +274,10 @@ object HighResCamera2Capture {
             Log.e(TAG, "HighRes capture hatası", e)
             return Result.failure(e)
         } finally {
-            try { session?.close() } catch (_: Exception) {}
-            try { deviceRef.get()?.close() } catch (_: Exception) {}
-            try { imageReader?.close() } catch (_: Exception) {}
+            RootPrivilegedCameraBridge.releaseOryonPerformanceBoost()
+            try { sessionRef.getAndSet(null)?.close() } catch (_: Exception) {}
+            try { deviceRef.getAndSet(null)?.close() } catch (_: Exception) {}
+            try { readerRef.getAndSet(null)?.close() } catch (_: Exception) {}
             thread.quitSafely()
         }
     }

@@ -532,6 +532,84 @@ object M3eSettingsSheet {
             initial = settings.hapticFeedback
         ) { settings.hapticFeedback = it }
 
+
+        // ==================== 5. ROOT PROVISUAL & QUALCOMM CAMX (ÇİFT MODLU) ====================
+        addSectionHeader("ROOT PROVISUAL & CAMX (MAGISK / KERNELSU)")
+
+        val rootStatusCard = TextView(activity).apply {
+            val activeNow = RootPrivilegedCameraBridge.isActive(settings)
+            text = if (activeNow) {
+                "● ${RootPrivilegedCameraBridge.rootBackendLabel} — Root ProVisual & Aux Beyaz Listesi Aktif"
+            } else {
+                "○ ${RootPrivilegedCameraBridge.rootBackendLabel} — Rootsuz Uyumlu Modda Çalışıyor"
+            }
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (activeNow) M3eTheme.STABILITY_GOOD else M3eTheme.TEXT_SECONDARY)
+            background = M3eTheme.roundedRect(
+                activity,
+                if (activeNow) Color.parseColor("#1A34C759") else Color.parseColor("#1D2026"),
+                14,
+                if (activeNow) Color.parseColor("#4434C759") else M3eTheme.STROKE_SUBTLE,
+                1
+            )
+            setPadding(M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10))
+        }
+        content.addView(
+            rootStatusCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = M3eTheme.dp(activity, 7)
+            }
+        )
+
+        addToggleRow(
+            title = "Root ProVisual & Aux Lens Kilidi Açıcı",
+            subtitle = "Root varsa yardımcı lens beyaz listesi & sistem optimizasyonlarını açar; rootsuzda sessizce pas geçer",
+            initial = settings.rootProModeEnabled,
+            requiresRebind = true
+        ) { enabled ->
+            settings.rootProModeEnabled = enabled
+            RootPrivilegedCameraBridge.recheckAsync(activity, settings) {}
+        }
+
+        addToggleRow(
+            title = "Samsung / Qualcomm Vendor Tag Enjeksiyonu",
+            subtitle = "HAL'ın ilan ettiği Live HDR, donanım MFNR ve Video MCTF 3DNR anahtarlarını dinamik uygular",
+            initial = settings.rootVendorTagInjection,
+            requiresRebind = true
+        ) { settings.rootVendorTagInjection = it }
+
+        addToggleRow(
+            title = "Oryon V2 İşlemci Önceliği (Burst & 4K60)",
+            subtitle = "Root ile Burst MFNR ve 4K60 kaydında işlem önceliğini artırır; kare düşüşünü ve gecikmeyi azaltır",
+            initial = settings.rootOryonBoost
+        ) { settings.rootOryonBoost = it }
+
+        val diagBtn = TextView(activity).apply {
+            text = "Root HAL, Gizli Lens & Vendor Tag Raporunu Gör"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(M3eTheme.ON_PRIMARY_CONTAINER)
+            gravity = Gravity.CENTER
+            background = M3eTheme.roundedRect(activity, M3eTheme.PRIMARY_CONTAINER, 14)
+            setPadding(0, M3eTheme.dp(activity, 10), 0, M3eTheme.dp(activity, 10))
+            setOnClickListener {
+                val report = RootPrivilegedCameraBridge.buildDiagnosticReport(activity, settings)
+                android.app.AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("S25 Ultra HAL & Root Teşhisi")
+                    .setMessage(report)
+                    .setPositiveButton("Tamam", null)
+                    .show()
+            }
+        }
+        content.addView(
+            diagBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = M3eTheme.dp(activity, 4)
+                bottomMargin = M3eTheme.dp(activity, 6)
+            }
+        )
+
         // Sıfırlama düğmesi
         val resetBtn = TextView(activity).apply {
             text = "Tüm Ayarları Varsayılana Sıfırla"

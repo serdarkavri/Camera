@@ -42,7 +42,7 @@ import kotlin.math.roundToInt
  * - Selfie Işığı aktifken otomatik `-0.20 EV` pozlama koruması ile yüz patlamasını önler.
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2Faz26"
+    private const val TAG = "BurstMfnrCam2Faz28"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -55,6 +55,7 @@ object BurstMfnrCamera2Capture {
         frontMirror: Boolean,
         jpegQuality: Int,
         isSelfieLightActive: Boolean = false,
+        settings: CameraSettingsStore? = null,
         onProgress: (done: Int, total: Int) -> Unit,
         onProcessingStart: () -> Unit
     ): Result<ByteArray> {
@@ -171,6 +172,7 @@ object BurstMfnrCamera2Capture {
         val rustHandleRef = AtomicLong(0L)
 
         try {
+            settings?.let { RootPrivilegedCameraBridge.acquireOryonPerformanceBoost(it) }
             cm.openCamera(
                 camId,
                 object : CameraDevice.StateCallback() {
@@ -407,6 +409,17 @@ object BurstMfnrCamera2Capture {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
                 }
+                settings?.let { st ->
+                    SamsungVendorTagEngine.applyToCamera2Builder(
+                        context = context,
+                        settings = st,
+                        cameraId = camId,
+                        builder = this,
+                        isVideo = false,
+                        isNight = (rustMode == RustComputationalBridge.MODE_NIGHT_HDR ||
+                            rustMode == RustComputationalBridge.MODE_SELFIE_NIGHT)
+                    )
+                }
             }.build()
 
             val burstList = List(totalTarget) { burstReq }
@@ -476,6 +489,7 @@ object BurstMfnrCamera2Capture {
             Log.e(TAG, "12MP Still-Demosaic Burst MFNR hatası", e)
             return Result.failure(e)
         } finally {
+            RootPrivilegedCameraBridge.releaseOryonPerformanceBoost()
             val leftHandle = rustHandleRef.getAndSet(0L)
             if (leftHandle != 0L) {
                 RustComputationalBridge.nightAbortSession(leftHandle)

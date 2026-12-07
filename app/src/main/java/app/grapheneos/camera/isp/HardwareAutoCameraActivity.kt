@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz27"
+        private const val TAG = "M3eHardwareFaz28"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -421,6 +421,15 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         if (RustComputationalBridge.isNativeReady) {
             RustComputationalBridge.setPerformanceProfile(settings.perfProfile)
         }
+        // FAZ 28: Çift Modlu (Rootlu + Rootsuz) Arka Plan Tarama (rootsuz cihazda sıfır gecikme!)
+        RootPrivilegedCameraBridge.initializeAsync(this, settings) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    cameraProvider?.let { discoverPhysicalBackLenses(it) }
+                    syncHardwareCapabilities()
+                }
+            }
+        }
         M3eTheme.enableHighRefreshRate(this, settings.highRefresh120Hz)
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -515,6 +524,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         deactivateSelfieIllumination()
         motionMonitor.stop()
         if (isRecording) stopVideoRecording()
+        RootPrivilegedCameraBridge.releaseOryonPerformanceBoost()
         audioFocusManager.stopAndRelease()
         super.onPause()
     }
@@ -706,6 +716,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 b.setCaptureRequestOption(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
             }
+            val c2Facing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            SamsungVendorTagEngine.applyToVideoControlOptions(this, settings, c2Facing, b)
             c2Ctrl.setCaptureRequestOptions(b.build())
         } catch (e: Exception) {
             Log.w(TAG, "Donanım Video 3DNR profili atlandı", e)
@@ -1273,6 +1289,14 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     )
                 }
             }
+            val c2FacingPrev = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            SamsungVendorTagEngine.applyToCameraXExtender(
+                this, settings, c2FacingPrev, boundPhysicalCameraId, previewExt, isVideoMode
+            )
         }
 
         val preview = previewBuilder.build().also {
@@ -1484,6 +1508,14 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
                     )
                 }
+                val c2FacingCap = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    CameraCharacteristics.LENS_FACING_BACK
+                } else {
+                    CameraCharacteristics.LENS_FACING_FRONT
+                }
+                SamsungVendorTagEngine.applyToCameraXExtender(
+                    this, settings, c2FacingCap, boundPhysicalCameraId, capExt, false
+                )
                 } // end if (!useVendorExt)
 
                 imageCapture = capBuilder.build()
@@ -1600,7 +1632,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             activeExtensionMode == ExtensionMode.AUTO -> "Fotoğraf • ProVisual AUTO"
             else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else if (settings.adaptiveWaveletDenoise) "Fotoğraf • 12MP + Wavelet" else "Fotoğraf • 12MP ProVisual"
         }
-        statusText.text = engineTag
+        statusText.text = if (RootPrivilegedCameraBridge.isActive(settings)) "$engineTag • ROOT" else engineTag
     }
 
     private fun selectOpticalLens(requestedZoom: Float, animateChip: Boolean = true) {
@@ -2414,6 +2446,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     frontMirror = mirror,
                     jpegQuality = quality,
                     isSelfieLightActive = (useSelfieLight && isFront),
+                    settings = settings,
                     onProgress = { done, total ->
                         runOnUiThread {
                             shutterRing.updateCaptureProgress(done.toFloat() / total.toFloat())
@@ -2474,7 +2507,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         cameraProvider?.unbindAll()
 
         processingExecutor.execute {
-            val res = HighResCamera2Capture.captureSingleJpegBlocking(this, spec, rot, q)
+            val res = HighResCamera2Capture.captureSingleJpegBlocking(this, spec, rot, q, settings)
             res.onSuccess { jpegBytes ->
                 val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 saveJpegBytesToGallery(jpegBytes, "S25U_${mpLabel}_SENSOR_$ts.jpg", "$mpLabel Sensör")
@@ -3008,6 +3041,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             when (event) {
                 is VideoRecordEvent.Start -> {
                     isRecording = true
+                    RootPrivilegedCameraBridge.acquireOryonPerformanceBoost(settings)
                     recStartMs = System.currentTimeMillis()
                     stabilityPill.visibility = View.GONE
                     recTimerBadge.visibility = View.VISIBLE
@@ -3017,6 +3051,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
                 is VideoRecordEvent.Finalize -> {
                     isRecording = false
+                    RootPrivilegedCameraBridge.releaseOryonPerformanceBoost()
                     audioFocusManager.stopAndRelease()
                     mainHandler.removeCallbacks(recTimerRunnable)
                     recTimerBadge.visibility = View.GONE

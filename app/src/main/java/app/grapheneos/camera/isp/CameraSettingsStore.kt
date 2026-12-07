@@ -18,9 +18,9 @@ class CameraSettingsStore(context: Context) {
         if (curVer < 23) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 26)
+                .putInt("settings_schema_version", 28)
                 .apply()
-        } else if (curVer < 26) {
+        } else if (curVer < 28) {
             // Faz 25 yükseltmesi: kişisel tercihleri koruyarak Vizör-3DNR Burst + Wavelet'i aktif et
             prefs.edit()
                 .putBoolean("true_yuv_burst_mfnr", true)
@@ -28,7 +28,7 @@ class CameraSettingsStore(context: Context) {
                 .putBoolean("shadow_denoise_enabled", false)
                 .putBoolean("front_day_mfnr_enabled", false)
                 .putBoolean("pro_clarity", false)
-                .putInt("settings_schema_version", 26)
+                .putInt("settings_schema_version", 28)
                 .apply()
         }
     }
@@ -188,12 +188,26 @@ class CameraSettingsStore(context: Context) {
         get() = prefs.getBoolean("true_detail_skin_engine", true)
         set(v) = prefs.edit().putBoolean("true_detail_skin_engine", v).apply()
 
+
+    // --- 14. Faz 28 Çift Modlu Root ProVisual & Qualcomm CamX Ayarları ---
+    var rootProModeEnabled: Boolean
+        get() = prefs.getBoolean("root_pro_mode_enabled", true) // Root yoksa otomatik pas geçilir
+        set(v) = prefs.edit().putBoolean("root_pro_mode_enabled", v).apply()
+
+    var rootVendorTagInjection: Boolean
+        get() = prefs.getBoolean("root_vendor_tag_injection", true)
+        set(v) = prefs.edit().putBoolean("root_vendor_tag_injection", v).apply()
+
+    var rootOryonBoost: Boolean
+        get() = prefs.getBoolean("root_oryon_boost", true)
+        set(v) = prefs.edit().putBoolean("root_oryon_boost", v).apply()
+
     fun hasActiveVisualProTools(): Boolean = showHistogram || showZebra || showFocusPeaking
 
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 26)
+            .putInt("settings_schema_version", 28)
             .apply()
     }
 }
