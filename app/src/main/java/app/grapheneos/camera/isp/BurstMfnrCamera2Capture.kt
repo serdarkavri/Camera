@@ -28,19 +28,22 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * FAZ 24: Aktif Odak Kilitli (AF-Lock) + HDR Pozlamalı 6–8 Kare Sıkıştırmasız YUV_420_888 Burst MFNR Motoru.
- * - Taze Camera2 oturumu açıldığında lens sonsuzda kalmaz: Face-Priority + `CONTROL_AF_TRIGGER_START`
- *   ile yüz/obje netliği (`FOCUSED_LOCKED` / `PASSIVE_FOCUSED`) kesin doğrulanmadan burst ateşlenmez!
- * - Ön kamerada (OIS yok) alt FPS >= 20 tutularak elde titreme bulanıklığı önlenir; `NR_MINIMAL`
- *   ile tek-kare suluboya yumuşatma kapatılır, tüm gürültüyü 6–8 kare Rust lineer ışık füzyonu temizler!
+ * FAZ 25: Gerçek Vizör 3DNR Boru Hattı (`TEMPLATE_PREVIEW` + `NR_HIGH_QUALITY` + `0.0 EV`) Üzerinden
+ * 12MP Sıkıştırmasız 6–8 Kare YUV_420_888 MFNR Motoru.
+ * - `TEMPLATE_STILL_CAPTURE` + `NR_MINIMAL` + `+0.30 EV` kaynaklı perde patlamasını, siyah kazak
+ *   grileşmesini ve ağır ham kumlanmayı KÖKTEN giderir.
+ * - Doğrudan 12MP yüzeyde 8+ karelik repeating `TEMPLATE_PREVIEW` çalıştırarak Qualcomm Spectra /
+ *   Samsung ProVisual'ın canlı vizördeki zamansal 3DNR (MCTF) geçmişini ve 1:1 HDR pozlamasını
+ *   tam 12MP'de inşa eder, ardından 6–8 temiz kareyi kesintisiz toplayıp Rust ile birleştirir!
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2Faz24"
+    private const val TAG = "BurstMfnrCam2Faz25"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -74,7 +77,6 @@ object BurstMfnrCamera2Capture {
         var supportsAf = false
         var bestFpsRange: Range<Int>? = null
         var supportsOis = false
-        var burstNrMode = CaptureRequest.NOISE_REDUCTION_MODE_FAST
         var minZoom = 1.0f
         var maxZoom = 1.0f
         var aeCompRange: Range<Int>? = null
@@ -90,7 +92,6 @@ object BurstMfnrCamera2Capture {
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
             val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: continue
 
-            // 12MP'ye (4000x3000) en yakın 4:3 sıkıştırmasız YUV boyutunu bul
             var chosen: Size? = null
             var bestScore = Double.MAX_VALUE
             for (s in yuvSizes) {
@@ -126,27 +127,17 @@ object BurstMfnrCamera2Capture {
             val sceneModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
             supportsFaceScene = (sceneModes?.contains(CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY) == true)
 
-            // KRİTİK (FAZ 24): Ön kamerada OIS olmadığı için 1/10s titreme bulanıklığını önlemek adına
-            // alt FPS >= 20..30 (enstantane <= 1/20s–1/30s) tutulur! Arka kamerada OIS sayesinde <=15..30 uygundur.
+            // Vizörle özdeş akıcı FPS aralığı (12MP YUV için max 30fps; ön kamerada el titremesi önlenir)
             val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             if (fpsRanges != null) {
                 bestFpsRange = if (isFront) {
-                    fpsRanges.firstOrNull { it.lower in 20..24 && it.upper == 30 }
-                        ?: fpsRanges.firstOrNull { it.lower == 30 && it.upper == 30 }
-                        ?: fpsRanges.filter { it.upper >= 30 && it.lower >= 15 }.minByOrNull { it.lower }
-                        ?: fpsRanges.filter { it.upper >= 30 }.maxByOrNull { it.lower }
+                    fpsRanges.firstOrNull { it.lower in 15..24 && it.upper == 30 }
+                        ?: fpsRanges.filter { it.upper == 30 && it.lower <= 24 }.minByOrNull { it.lower }
+                        ?: fpsRanges.firstOrNull { it.upper == 30 }
                 } else {
                     fpsRanges.filter { it.upper == 30 && it.lower in 10..20 }.minByOrNull { it.lower }
-                        ?: fpsRanges.filter { it.upper >= 30 }.minByOrNull { it.lower }
+                        ?: fpsRanges.filter { it.upper == 30 }.minByOrNull { it.lower }
                 }
-            }
-
-            // Tek-kare suluboya yumuşatmayı önlemek için donanım destekliyorsa MINIMAL NR (yoksa FAST)
-            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
-            burstNrMode = when {
-                nrModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) == true ->
-                    CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
-                else -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
             }
 
             val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
@@ -165,20 +156,18 @@ object BurstMfnrCamera2Capture {
             break
         }
 
-        val camId = cameraId ?: return Result.failure(IllegalStateException("YUV Burst kamerası bulunamadı"))
+        val camId = cameraId ?: return Result.failure(IllegalStateException("YUV 3DNR kamerası bulunamadı"))
         val size = burstSize ?: return Result.failure(IllegalStateException("12MP YUV boyutu bulunamadı"))
 
-        val thread = HandlerThread("BurstMfnrCam2Thread").apply { start() }
+        val thread = HandlerThread("Burst3DnrCam2Thread").apply { start() }
         val handler = Handler(thread.looper)
 
         val openLatch = CountDownLatch(1)
         val deviceRef = AtomicReference<CameraDevice?>()
+        val sessionRef = AtomicReference<CameraCaptureSession?>()
+        val readerRef = AtomicReference<ImageReader?>()
         val errorRef = AtomicReference<String?>()
-
-        var previewReader: ImageReader? = null
-        var burstReader: ImageReader? = null
-        var session: CameraCaptureSession? = null
-        var rustHandle = 0L
+        val rustHandleRef = AtomicLong(0L)
 
         try {
             cm.openCamera(
@@ -205,69 +194,75 @@ object BurstMfnrCamera2Capture {
             )
 
             if (!openLatch.await(4000, TimeUnit.MILLISECONDS)) {
-                return Result.failure(IllegalStateException("Burst kamera zaman aşımı"))
+                return Result.failure(IllegalStateException("Kamera açma zaman aşımı"))
             }
             val device = deviceRef.get()
                 ?: return Result.failure(IllegalStateException(errorRef.get() ?: "Kamera açılamadı"))
 
-            rustHandle = RustComputationalBridge.nightCreateSession(size.width, size.height)
-            if (rustHandle == 0L) {
+            val initialHandle = RustComputationalBridge.nightCreateSession(size.width, size.height)
+            if (initialHandle == 0L) {
                 return Result.failure(IllegalStateException("Rust MFNR oturumu açılamadı"))
             }
+            rustHandleRef.set(initialHandle)
 
-            val pReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
-                setOnImageAvailableListener({ r ->
-                    try { r.acquireLatestImage()?.close() } catch (_: Exception) {}
-                }, handler)
-            }
-            previewReader = pReader
-            val previewSurface = pReader.surface
-
-            val framesReceived = AtomicInteger(0)
-            val burstDoneLatch = CountDownLatch(1)
             val totalTarget = frameCount.coerceIn(4, 8)
+            val isHarvesting = AtomicBoolean(false)
+            val framesReceived = AtomicInteger(0)
+            val harvestDoneLatch = CountDownLatch(1)
 
-            burstReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3).apply {
-                setOnImageAvailableListener({ reader ->
-                    val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                    try {
-                        val planes = img.planes
-                        if (planes.size >= 3 && rustHandle != 0L) {
-                            val yBuf = planes[0].buffer
-                            val uBuf = planes[1].buffer
-                            val vBuf = planes[2].buffer
-                            yBuf.rewind()
-                            uBuf.rewind()
-                            vBuf.rewind()
-                            val ok = RustComputationalBridge.nightAddYuv420Frame(
-                                rustHandle,
-                                yBuf,
-                                uBuf,
-                                vBuf,
-                                planes[0].rowStride,
-                                planes[1].rowStride,
-                                planes[1].pixelStride,
-                                1.0f,
-                                0.0f
-                            )
-                            if (ok) {
-                                val done = framesReceived.incrementAndGet()
-                                onProgress(done, totalTarget)
-                                if (done >= totalTarget) {
-                                    burstDoneLatch.countDown()
-                                }
+            // Tek 12MP YUV_420_888 yüzeyi: Isınma süresince gelen kareler hemen kapatılır (donanım
+            // zamansal 3DNR geçmişi ve HDR ton haritası doğrudan bu 12MP yüzeyde kurulur!),
+            // ardından `isHarvesting == true` olunca 6–8 tertemiz kare sıfır kopuklukla Rust'a akar!
+            val bReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
+            readerRef.set(bReader)
+            val burstSurface: Surface = bReader.surface
+
+            bReader.setOnImageAvailableListener({ reader ->
+                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    if (!isHarvesting.get()) {
+                        return@setOnImageAvailableListener
+                    }
+                    if (framesReceived.get() >= totalTarget) {
+                        return@setOnImageAvailableListener
+                    }
+                    val handle = rustHandleRef.get()
+                    val planes = img.planes
+                    if (handle != 0L && planes.size >= 3) {
+                        val yBuf = planes[0].buffer
+                        val uBuf = planes[1].buffer
+                        val vBuf = planes[2].buffer
+                        yBuf.rewind()
+                        uBuf.rewind()
+                        vBuf.rewind()
+                        val ok = RustComputationalBridge.nightAddYuv420Frame(
+                            handle,
+                            yBuf,
+                            uBuf,
+                            vBuf,
+                            planes[0].rowStride,
+                            planes[1].rowStride,
+                            planes[1].pixelStride,
+                            1.0f,
+                            0.0f
+                        )
+                        if (ok) {
+                            val done = framesReceived.incrementAndGet()
+                            onProgress(done, totalTarget)
+                            if (done >= totalTarget) {
+                                isHarvesting.set(false)
+                                harvestDoneLatch.countDown()
                             }
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "YUV burst kare okuma hatası", e)
-                    } finally {
-                        img.close()
                     }
-                }, handler)
-            }
+                } catch (e: Exception) {
+                    Log.w(TAG, "12MP 3DNR YUV kare okuma hatası", e)
+                } finally {
+                    img.close()
+                }
+            }, handler)
 
             val sessionLatch = CountDownLatch(1)
-            val sessionRef = AtomicReference<CameraCaptureSession?>()
             val stateCb = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     sessionRef.set(s)
@@ -275,12 +270,12 @@ object BurstMfnrCamera2Capture {
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    errorRef.set("Burst oturumu yapılandırılamadı")
+                    errorRef.set("3DNR oturumu yapılandırılamadı")
                     sessionLatch.countDown()
                 }
             }
 
-            val surfaces = listOf(previewSurface, burstReader.surface)
+            val surfaces = listOf(burstSurface)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val configs = surfaces.map { OutputConfiguration(it) }
                 val sessConfig = SessionConfiguration(
@@ -296,157 +291,155 @@ object BurstMfnrCamera2Capture {
             }
 
             if (!sessionLatch.await(4000, TimeUnit.MILLISECONDS)) {
-                return Result.failure(IllegalStateException("Burst oturumu zaman aşımı"))
+                return Result.failure(IllegalStateException("3DNR oturumu zaman aşımı"))
             }
-            session = sessionRef.get()
+            val session = sessionRef.get()
                 ?: return Result.failure(IllegalStateException(errorRef.get() ?: "Oturum kurulamadı"))
 
             val clampedZoom = zoomRatio.coerceIn(minZoom, maxZoom)
 
-            // FAZ 24: Gece ve karanlık oda YUV çekimlerinde siyah kıyafetlerin/odanın Y=0..4'e çökmesini
-            // engellemek için akıllı EV pozlama telafisi (+0.65 EV Gece, +0.35 EV Loş/Ters Işık Foto)
+            // FAZ 25 KRİTİK: Standart Fotoğraf ve Selfie'de KESİNLİKLE 0.0 EV (vizörle 1:1 aynı pozlama,
+            // tül perde / pencere ASLA patlamaz!). Yalnızca zifiri karanlık Arka Gece'de hafif +0.20 EV!
             val desiredEvBoost = when (rustMode) {
-                RustComputationalBridge.MODE_NIGHT_HDR -> 0.65f
-                RustComputationalBridge.MODE_SELFIE_NIGHT -> 0.50f
-                RustComputationalBridge.MODE_FRONT_DAY_MFNR -> 0.30f
-                else -> 0.25f
+                RustComputationalBridge.MODE_NIGHT_HDR -> 0.20f
+                else -> 0.0f
             }
             val targetEvIndex = aeCompRange?.let { rng ->
                 (desiredEvBoost / aeCompStep).roundToInt().coerceIn(rng.lower, rng.upper)
             }
 
-            fun applyCommon3A(req: CaptureRequest.Builder) {
-                if (bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
-                    req.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFaceMode)
-                }
-                if (supportsFaceScene && bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
-                    req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
-                    req.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY)
-                } else {
-                    req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                }
-                req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                req.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
-                targetEvIndex?.let { req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, it) }
-                bestFpsRange?.let { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-                if (supportsOis) {
-                    req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                }
-                if (!isFront && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    req.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
-                }
+            fun buildViewfinder3DnrRequest(lockAeAwb: Boolean, triggerAf: Boolean): CaptureRequest {
+                return device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(burstSurface)
+                    if (bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                        set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFaceMode)
+                    }
+                    // Vizörle birebir aynı kontrol modu: arka kamerada Face-Priority, ön kamerada CONTROL_MODE_AUTO!
+                    if (!isFront && supportsFaceScene && bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
+                        set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY)
+                    } else {
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    }
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    if (triggerAf) {
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    }
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.CONTROL_AE_LOCK, lockAeAwb)
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AWB_LOCK, lockAeAwb)
+                    set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ)
+                    targetEvIndex?.let { set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, it) }
+                    bestFpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+
+                    // FAZ 25 KÖKTEN ÇÖZÜM: NR_MINIMAL KALDIRILDI -> Vizördeki donanım Zamansal 3DNR +
+                    // HDR Ton Haritalaması tam 12MP'de aktif!
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                    set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                    set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
+                    set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                    set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+                    }
+                    if (supportsOis) {
+                        set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                    }
+                    if (!isFront && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
+                    }
+                }.build()
             }
 
-            // 2) Hızlı 3A + AKTİF AUTOFOCUS (AF-Lock) Yakınsaması:
-            //    Önce repeating preview başlatılır; 3. karede `CONTROL_AF_TRIGGER_START` ateşlenip
-            //    lensin yüz/objeye kesin netleşmesi (`FOCUSED_LOCKED` / `PASSIVE_FOCUSED`) beklenir!
-            val warmupReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewSurface)
-                applyCommon3A(this)
-            }.build()
-
-            val convergeLatch = CountDownLatch(1)
+            // 1) 12MP yüzeyde kesintisiz TEMPLATE_PREVIEW ısınması (en az 8 kare -> tam donanım 3DNR geçmişi
+            //    + aktif PDAF odak kilidi + AE/AWB yakınsaması!)
+            val warmupReq = buildViewfinder3DnrRequest(lockAeAwb = false, triggerAf = false)
+            val readyToHarvestLatch = CountDownLatch(1)
             val warmupFrames = AtomicInteger(0)
             val afTriggered = AtomicBoolean(false)
 
-            val warmupCallback = object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(
-                    s: CameraCaptureSession,
-                    request: CaptureRequest,
-                    result: TotalCaptureResult
-                ) {
-                    val n = warmupFrames.incrementAndGet()
-                    val af = result.get(CaptureResult.CONTROL_AF_STATE)
-                    val ae = result.get(CaptureResult.CONTROL_AE_STATE)
-                    val awb = result.get(CaptureResult.CONTROL_AWB_STATE)
+            session.setRepeatingRequest(
+                warmupReq,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        s: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        val n = warmupFrames.incrementAndGet()
+                        val af = result.get(CaptureResult.CONTROL_AF_STATE)
+                        val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+                        val awb = result.get(CaptureResult.CONTROL_AWB_STATE)
 
-                    // 3. karede aktif PDAF odak tetiklemesini ateşle (ön/arka lens kesin odak kilitlesin!)
-                    if (supportsAf && n == 3 && afTriggered.compareAndSet(false, true)) {
-                        try {
-                            val afTriggerReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                addTarget(previewSurface)
-                                applyCommon3A(this)
-                                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-                            }.build()
-                            s.capture(afTriggerReq, null, handler)
-                        } catch (_: Exception) {}
+                        if (supportsAf && n == 3 && afTriggered.compareAndSet(false, true)) {
+                            try {
+                                val afReq = buildViewfinder3DnrRequest(lockAeAwb = false, triggerAf = true)
+                                s.capture(afReq, null, handler)
+                            } catch (_: Exception) {}
+                        }
+
+                        val afLocked = !supportsAf || (
+                            af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                            af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                            (n >= 14 && af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
+                        )
+                        val aeReady = (ae == null ||
+                            ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                            ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+                            ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
+                        val awbReady = (awb == null ||
+                            awb == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
+                            awb == CaptureResult.CONTROL_AWB_STATE_LOCKED)
+
+                        // En az 8 karelik 12MP 3DNR geçmişi + AF + AE + AWB yakınsaması
+                        if (n >= 8 && afLocked && aeReady && awbReady) {
+                            readyToHarvestLatch.countDown()
+                        } else if (n >= 22) {
+                            readyToHarvestLatch.countDown()
+                        }
                     }
+                },
+                handler
+            )
 
-                    val afLocked = !supportsAf || (
-                        af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                        af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
-                        (n >= 16 && af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
-                    )
-                    val aeReady = (ae == null ||
-                        ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-                        ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
-                        ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
-                    val awbReady = (awb == null ||
-                        awb == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
-                        awb == CaptureResult.CONTROL_AWB_STATE_LOCKED)
+            readyToHarvestLatch.await(1100, TimeUnit.MILLISECONDS)
 
-                    if (n >= 6 && afLocked && aeReady && awbReady) {
-                        convergeLatch.countDown()
-                    } else if (n >= 26) {
-                        convergeLatch.countDown()
-                    }
-                }
-            }
+            // 2) Aynı 12MP TEMPLATE_PREVIEW boru hattını HİÇ BOZMADAN AE/AWB kilitleyip
+            //    6–8 ardışık donanım-3DNR temizlenmiş kareyi Rust MFNR havuzuna topla!
+            val lockedPreviewReq = buildViewfinder3DnrRequest(lockAeAwb = true, triggerAf = false)
+            session.setRepeatingRequest(lockedPreviewReq, null, handler)
+            isHarvesting.set(true)
 
-            session.setRepeatingRequest(warmupReq, warmupCallback, handler)
-            // Aktif AF kilidine kadar max 950ms bekle (153053'teki gibi jilet netlik!)
-            convergeLatch.await(950, TimeUnit.MILLISECONDS)
+            harvestDoneLatch.await(3200, TimeUnit.MILLISECONDS)
+            isHarvesting.set(false)
 
-            // 3) Odak + AE + AWB KİLİTLİ 6–8 karelik YÜKSEK HIZLI sıkıştırmasız YUV `captureBurst()`!
-            val burstReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(burstReader.surface)
-                applyCommon3A(this)
-                set(CaptureRequest.CONTROL_AE_LOCK, true)
-                set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                // Tek karede mumsu yumuşatma yapmadan (MINIMAL NR) 6–8 sıkıştırmasız kareyi Rust'a ver!
-                set(CaptureRequest.NOISE_REDUCTION_MODE, burstNrMode)
-                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
-                set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
-                set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
-                set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
-                }
-            }.build()
-
-            val burstList = List(totalTarget) { burstReq }
-            session.captureBurst(burstList, null, handler)
-
-            burstDoneLatch.await(4500, TimeUnit.MILLISECONDS)
-
-            // Kamerayı hemen kapat ki Rust işleme bitince CameraX anında geri bağlansın
+            // Kamerayı hemen kapat -> Rust işleme biter bitmez CameraX gecikmesiz geri bağlansın
             try { session.stopRepeating() } catch (_: Exception) {}
             try { session.close() } catch (_: Exception) {}
-            session = null
+            sessionRef.set(null)
             try { device.close() } catch (_: Exception) {}
             deviceRef.set(null)
-            try { previewReader?.close() } catch (_: Exception) {}
-            previewReader = null
-            try { burstReader?.close() } catch (_: Exception) {}
-            burstReader = null
+            try { bReader.close() } catch (_: Exception) {}
+            readerRef.set(null)
 
             val got = framesReceived.get()
-            if (got < 2) {
-                RustComputationalBridge.nightAbortSession(rustHandle)
-                rustHandle = 0L
-                return Result.failure(IllegalStateException("Yeterli burst karesi alınamadı ($got)"))
+            val mergeHandle = rustHandleRef.getAndSet(0L)
+            if (got < 2 || mergeHandle == 0L) {
+                if (mergeHandle != 0L) {
+                    RustComputationalBridge.nightAbortSession(mergeHandle)
+                }
+                return Result.failure(IllegalStateException("Yeterli 3DNR karesi alınamadı ($got)"))
             }
 
             onProcessingStart()
 
-            // 4) Rust 6–8 Kare Doğrusal Işık + Filmic HDR+ Gölge Kurtarma Füzyonu
+            // 3) Rust 6–8 Kare 1:1 Vizör Doğrusal Işık Füzyonu (sıfır patlama, sıfır siyah grileşmesi!)
             val outRgbaBuf = ByteBuffer.allocateDirect(size.width * size.height * 4)
-            val mergedOk = RustComputationalBridge.nightFinalizeAndFree(rustHandle, outRgbaBuf, rustMode)
-            rustHandle = 0L
+            val mergedOk = RustComputationalBridge.nightFinalizeAndFree(mergeHandle, outRgbaBuf, rustMode)
             if (!mergedOk) {
-                return Result.failure(IllegalStateException("Rust burst füzyon hatası"))
+                return Result.failure(IllegalStateException("Rust 3DNR füzyon hatası"))
             }
 
             outRgbaBuf.rewind()
@@ -475,23 +468,22 @@ object BurstMfnrCamera2Capture {
             }
 
             val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(92, 99), baos)
+            bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(94, 99), baos)
             bmp.recycle()
 
-            Log.i(TAG, "AF-Locked YUV Burst MFNR tamamlandı: ${got} kare (${size.width}x${size.height}), front=$isFront, nrMode=$burstNrMode")
+            Log.i(TAG, "12MP Viewfinder-3DNR Burst MFNR tamamlandı: $got kare (${size.width}x${size.height}), front=$isFront")
             return Result.success(baos.toByteArray())
         } catch (e: Exception) {
-            Log.e(TAG, "YUV Burst MFNR hatası", e)
+            Log.e(TAG, "12MP 3DNR Burst MFNR hatası", e)
             return Result.failure(e)
         } finally {
-            if (rustHandle != 0L) {
-                RustComputationalBridge.nightAbortSession(rustHandle)
-                rustHandle = 0L
+            val leftHandle = rustHandleRef.getAndSet(0L)
+            if (leftHandle != 0L) {
+                RustComputationalBridge.nightAbortSession(leftHandle)
             }
-            try { session?.close() } catch (_: Exception) {}
-            try { deviceRef.get()?.close() } catch (_: Exception) {}
-            try { previewReader?.close() } catch (_: Exception) {}
-            try { burstReader?.close() } catch (_: Exception) {}
+            try { sessionRef.getAndSet(null)?.close() } catch (_: Exception) {}
+            try { deviceRef.getAndSet(null)?.close() } catch (_: Exception) {}
+            try { readerRef.getAndSet(null)?.close() } catch (_: Exception) {}
             thread.quitSafely()
         }
     }

@@ -14,11 +14,21 @@ class CameraSettingsStore(context: Context) {
         context.applicationContext.getSharedPreferences("m3e_camera_pro_settings", Context.MODE_PRIVATE)
 
     init {
-        // Faz 16 kurulduğunda eski üst üste binen bozuk ayarları tek seferlik kusursuz varsayılanlara geçir
-        if (prefs.getInt("settings_schema_version", 0) < 23) {
+        val curVer = prefs.getInt("settings_schema_version", 0)
+        if (curVer < 23) {
             prefs.edit()
                 .clear()
-                .putInt("settings_schema_version", 23)
+                .putInt("settings_schema_version", 25)
+                .apply()
+        } else if (curVer < 25) {
+            // Faz 25 yükseltmesi: kişisel tercihleri koruyarak Vizör-3DNR Burst + Wavelet'i aktif et
+            prefs.edit()
+                .putBoolean("true_yuv_burst_mfnr", true)
+                .putBoolean("adaptive_wavelet_denoise", true)
+                .putBoolean("shadow_denoise_enabled", false)
+                .putBoolean("front_day_mfnr_enabled", false)
+                .putBoolean("pro_clarity", false)
+                .putInt("settings_schema_version", 25)
                 .apply()
         }
     }
@@ -177,7 +187,7 @@ class CameraSettingsStore(context: Context) {
     fun resetToDefaults() {
         prefs.edit()
             .clear()
-            .putInt("settings_schema_version", 23)
+            .putInt("settings_schema_version", 25)
             .apply()
     }
 }

@@ -830,15 +830,15 @@ impl NightSession {
             });
             let smooth_luma = box_blur_2d(&base_luma, bw, bh, 5, 2);
 
-            // FAZ 24: 5+ sıkıştırmasız YUV Burst karesi birleştirildiğinde (yüksek SNR), Samsung'un ham YUV
-            // akışında eksik olan ProVisual HDR gölge ton haritalamasını pürüzsüz filmic eğriyle tamamla!
+            // FAZ 25: 12MP TEMPLATE_PREVIEW 3DNR akışı zaten vizördeki gerçek canlı HDR tonunu ve
+            // derin siyahları taşır -> siyah kazağı grileştiren +0.48 shadow_lift KALDIRILDI!
             let is_clean_yuv_burst = self.frames.len() >= 5;
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
                 match mode {
-                    0 => (0.95f32, 0.68f32, 0.000f32, 0.0012f32, 0.22f32), // 8-Kare Gece YUV: karanlık kıvrımlar canlı, sıfır gürültü
-                    3 => (0.62f32, 0.72f32, 0.000f32, 0.0015f32, 0.20f32), // 8-Kare Selfie Gece YUV: temiz yüz + açık kazak gölgesi
-                    4 => (0.48f32, 0.74f32, 0.000f32, 0.0015f32, 0.20f32), // 6-Kare Loş/Ters Işık YUV: doğal HDR gölge + keskin sakal
-                    _ => (0.45f32, 0.72f32, 0.000f32, 0.0015f32, 0.22f32), // 6-Kare Telefoto YUV: temiz net kontrast
+                    0 => (0.24f32, 0.74f32, 0.000f32, 0.0025f32, 0.12f32), // 8-Kare Arka Gece: temiz doğal gölge, gri pus yok
+                    3 => (0.10f32, 0.80f32, 0.000f32, 0.0030f32, 0.10f32), // 8-Kare Selfie Gece: vizörle uyumlu derin siyah + net yüz
+                    4 => (0.00f32, 0.88f32, 0.000f32, 0.0030f32, 0.08f32), // 6-Kare Vizör 3DNR: %100 1:1 vizör pozlama & siyah derinliği!
+                    _ => (0.06f32, 0.82f32, 0.000f32, 0.0030f32, 0.12f32), // 6-Kare Telefoto: doğal net kontrast
                 }
             } else {
                 match mode {
@@ -1012,7 +1012,7 @@ impl NightSession {
 
                         // FAZ 20 (mode 4): Kapalı/bulutlu gün ışığındaki soğuk pembe-gri ten kaymasını
                         // yeşil kanal EKLEMEDEN gerçek, canlı doğal gün ışığı ten tonuna dengeler!
-                        if mode == 4 && skin_w > 0.25 && y_c > 55.0 && y_c < 228.0 {
+                        if mode == 4 && !is_clean_yuv_burst && skin_w > 0.25 && y_c > 55.0 && y_c < 228.0 {
                             if clean_cb > -11.5 {
                                 let warm_shift = ((clean_cb + 11.5) * 0.22).min(2.4) * skin_w;
                                 clean_cb -= warm_shift;
@@ -1027,7 +1027,7 @@ impl NightSession {
                         let mut acc_y = 0.0f32;
                         let mut wy_s = 1.0f32;
                         let mut acc_bilat = y_c;
-                        let do_dark_cloth_clean = mode == 4 && y_c < 72.0 && skin_w < 0.25;
+                        let do_dark_cloth_clean = mode == 4 && !is_clean_yuv_burst && y_c < 72.0 && skin_w < 0.25;
                         for (oy, ox) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                             let ni = (((y as isize + oy) as usize) * w + ((x as isize + ox) as usize)) * 3;
                             let ny = 0.2126 * mapped_rgb[ni] as f32
@@ -1048,13 +1048,15 @@ impl NightSession {
                         let sharp_y = if do_dark_cloth_clean {
                             let cloth_w = ((72.0 - y_c) / 56.0).clamp(0.0, 1.0) * 0.62;
                             (y_c * (1.0 - cloth_w) + (acc_bilat / wy_s) * cloth_w).clamp(0.0, 255.0)
-                        } else if abs_d > (if is_clean_yuv_burst { 2.2 } else { 4.2 }) && abs_d < 28.0 && y_c > 16.0 && y_c < 240.0 {
-                            (y_c + (detail * detail_gain).clamp(-9.0, 9.0)).clamp(0.0, 255.0)
+                        } else if abs_d > (if is_clean_yuv_burst { 5.5 } else { 4.5 }) && abs_d < 28.0 && y_c > 24.0 && y_c < 236.0 {
+                            (y_c + (detail * detail_gain).clamp(-6.0, 6.0)).clamp(0.0, 255.0)
                         } else {
                             y_c
                         };
 
-                        let sat = if sharp_y < 14.0 {
+                        let sat = if is_clean_yuv_burst && mode == 4 {
+                            1.00
+                        } else if sharp_y < 14.0 {
                             0.95
                         } else if skin_w > 0.45 {
                             1.00

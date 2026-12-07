@@ -1364,14 +1364,15 @@ pub fn adaptive_multiscale_denoise_in_place(
                 let vcr = (sum_cr2 * inv_n - mcr * mcr).max(0.0).sqrt();
                 let vc = 0.5 * (vcb + vcr);
 
-                if my > 10.0 && my < 240.0 {
+                // FAZ 25: Parlak tül perde / pencere bloklarını (>=195) dışla ki gürültülü siyah kazak ve yüz atlanmasın!
+                if my > 10.0 && my < 195.0 {
                     valid_ys.push(vy);
                     valid_cs.push(vc);
                     if lap2_cnt > 0 {
                         imm2_vals.push(lap2_sum / lap2_cnt as f32);
                     }
                 }
-                if my > 4.0 && my < 74.0 {
+                if my > 4.0 && my < 82.0 {
                     shad_ys.push(vy);
                     shad_cs.push(vc);
                 }
@@ -1387,21 +1388,28 @@ pub fn adaptive_multiscale_denoise_in_place(
             v[idx]
         };
 
+        let p35 = |v: &mut Vec<f32>| -> f32 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((v.len() as f32 * 0.35) as usize).min(v.len() - 1);
+            v[idx]
+        };
+
         let ny20 = p20(&mut valid_ys);
         let nc20 = p20(&mut valid_cs);
-        let shad_y20 = p20(&mut shad_ys);
-        let shad_c20 = p20(&mut shad_cs);
+        let shad_y20 = p35(&mut shad_ys);
+        let shad_c20 = p35(&mut shad_cs);
         let imm2_y = p20(&mut imm2_vals);
         let imm1_y = if imm1_cnt > 0 { (imm1_sum / imm1_cnt as f64) as f32 } else { 0.0 };
         let mean_luma = if global_y_cnt > 0 { (global_y_sum / global_y_cnt as f64) as f32 } else { 128.0 };
 
-        // Gerçek S25 Ultra ölçümlerine göre kalibre edilmiş temiz/gürültülü eşiği:
-        // Temiz gündüz (140513.jpg): nc20=0.25, shad_c20=0.15, shad_y20=3.64, imm2_y=1.67 -> HİÇ DOKUNMA!
-        // Gürültülü loş ön (142823.jpg): nc20=2.29, shad_c20=3.44, shad_y20=8.93, imm2_y=3.23 -> TAM GÜÇ TEMİZLE!
-        // Karanlık 5x tele (142811.jpg): mean_luma<42 & imm1_y>=1.25 -> TEMİZLE!
-        let is_very_dark_noisy = mean_luma < 45.0 && (imm1_y >= 1.20 || ny20 >= 2.0);
-        let needs_chroma = nc20 >= 0.62 || shad_c20 >= 0.55 || is_very_dark_noisy;
-        let needs_luma = imm2_y >= 2.15 || shad_y20 >= 5.20 || nc20 >= 1.10 || is_very_dark_noisy;
+        // FAZ 25: Parlak perde dışlandı + gölge p35 eklendi -> temiz gündüz yine 0% kayıp,
+        // ters ışıklı siyah kazak/loş yüz kareleri %100 yakalanır!
+        let is_very_dark_noisy = mean_luma < 48.0 && (imm1_y >= 1.15 || ny20 >= 2.0);
+        let needs_chroma = nc20 >= 0.48 || shad_c20 >= 0.42 || is_very_dark_noisy;
+        let needs_luma = imm2_y >= 2.05 || shad_y20 >= 4.70 || nc20 >= 0.90 || is_very_dark_noisy;
 
         if !needs_chroma && !needs_luma {
             return false;

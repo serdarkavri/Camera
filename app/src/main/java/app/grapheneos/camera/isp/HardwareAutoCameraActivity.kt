@@ -101,7 +101,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz24"
+        private const val TAG = "M3eHardwareFaz25"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1577,6 +1577,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.AUTO -> "Ön • ProVisual AUTO + Wavelet"
             lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.HDR -> "Ön • ProVisual HDR + Wavelet"
             lensFacing == CameraSelector.LENS_FACING_FRONT && activeExtensionMode == ExtensionMode.NIGHT -> "Ön • ProVisual NIGHT"
+            lensFacing == CameraSelector.LENS_FACING_FRONT && settings.trueYuvBurstMfnr -> "Ön • 12MP Vizör 3DNR+"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.adaptiveWaveletDenoise -> "Ön • 12MP + Wavelet Temiz"
             lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön Kamera • 12MP ProVisual"
             activeExtensionMode == ExtensionMode.NIGHT -> "Gece • ProVisual Nightography"
@@ -2008,8 +2009,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             captureTrueYuvBurstMfnr(
                 frameCount = 6,
                 rustMode = if (isFrontLens) RustComputationalBridge.MODE_FRONT_DAY_MFNR else RustComputationalBridge.MODE_NIGHT_HDR,
-                prefix = if (isFrontLens) "S25U_FRONT_YUV6" else "S25U_YUV6",
-                uiTitle = if (isFrontLens) "Ön 6-Kare AF+YUV" else "6-Kare YUV HDR",
+                prefix = if (isFrontLens) "S25U_FRONT_3DNR6" else "S25U_3DNR6",
+                uiTitle = if (isFrontLens) "Ön 6-Kare Vizör 3DNR" else "6-Kare Vizör 3DNR",
                 useSelfieLight = false
             )
             return
