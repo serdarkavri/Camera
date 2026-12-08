@@ -179,4 +179,36 @@ object RustComputationalBridge {
         highlightDesat: Float,
         chromaClean: Float
     ): Boolean
+
+    // Faz 41: 10/12-Bit Bayer RAW_SENSOR Night Sight HDR+ (Physical ID 5 -> Zero HAL YUV NR!)
+    external fun rawNightCreateSession(width: Int, height: Int): Long
+    external fun rawNightAddFrame(
+        handle: Long,
+        rawU16LeBuffer: ByteBuffer,
+        rowStrideBytes: Int,
+        evOffset: Float
+    ): Boolean
+    external fun rawNightFinalizeToRgbaAndFree(
+        handle: Long,
+        outRgbaBuffer: ByteBuffer,
+        cfaPattern: Int,
+        bl0: Float,
+        bl1: Float,
+        bl2: Float,
+        bl3: Float,
+        whiteLevel: Float,
+        wbR: Float,
+        wbG: Float,
+        wbB: Float,
+        c00: Float,
+        c01: Float,
+        c02: Float,
+        c10: Float,
+        c11: Float,
+        c12: Float,
+        c20: Float,
+        c21: Float,
+        c22: Float
+    ): Boolean
+    external fun rawNightAbortSession(handle: Long)
 }

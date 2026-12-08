@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz40"
+        private const val TAG = "M3eHardwareFaz41"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1593,7 +1593,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
-            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Clean Night HDR+"
+            photoSubMode == PhotoSubMode.NIGHT -> if (selectedZoom in 0.90f..1.45f) "Gece • ID5 10-bit RAW HDR+" else "Gece • 8-Kare Clean Night HDR+"
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
@@ -1815,8 +1815,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     } else {
                         captureDirectHardwarePhoto()
                     }
+                } else if (RustComputationalBridge.isNativeReady && !isFront && selectedZoom in 0.90f..1.45f) {
+                    // FAZ 41: Fiziksel ID 5 Sensörde 10-bit Bayer RAW_SENSOR HDR+ Gece Modu (Sıfır HAL YUV NR!)
+                    val rawFrames = if (liveSceneLuma < 42f) 10 else 8
+                    captureRaw10NightSight(frameCount = rawFrames)
                 } else if (RustComputationalBridge.isNativeReady) {
-                    // FAZ 37: Kısa enstantane (<=33ms) + 10–12 Kare NR_MINIMAL Night Sight YUV Burst!
                     val nightFrames = if (liveSceneLuma < 42f) 10 else 8
                     captureTrueYuvBurstMfnr(
                         frameCount = nightFrames,
@@ -2452,6 +2455,77 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
      * CameraX geçici serbest bırakılır, 250ms içinde 6–8 sıkıştırmasız 12MP YUV karesi
      * doğrudan Rust doğrusal ışık motorunda birleştirilir ve CameraX anında geri bağlanır!
      */
+
+    /**
+     * FAZ 41: Fiziksel ID 5 Sensörde 10-bit Bayer RAW_SENSOR HDR+ Gece Modu:
+     * Samsung YUV NR katmanını %100 atlar; gerçek manuel 50–125ms OIS + düşük ISO RAW10 karelerini
+     * Rust doğrusal foton uzayında birleştirip Malvar-He-Cutler 5×5 ile geliştirir!
+     */
+    private fun captureRaw10NightSight(frameCount: Int = 8) {
+        if (isCapturingPhoto) return
+        isCapturingPhoto = true
+        val rot = rotationController.currentSurfaceRotation
+        val quality = max(settings.jpegQuality, 98)
+
+        shutterOuter.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90L).start()
+        shutterRing.startCaptureProgress()
+        statusText.text = "ID5 10-bit RAW HDR+ • Hazırlanıyor..."
+
+        cameraProvider?.unbindAll()
+        mainHandler.postDelayed({
+            processingExecutor.execute {
+                val telemetryRef = java.util.concurrent.atomic.AtomicReference("ID5 RAW10 HDR+")
+                val res = RawNightCamera2Capture.captureRaw10NightBlocking(
+                    context = this,
+                    preferredCameraId = "5",
+                    frameCount = frameCount,
+                    displaySurfaceRotation = rot,
+                    jpegQuality = quality,
+                    isLowLight = isLowLightScene,
+                    focusNormX = lastFocusNormX,
+                    focusNormY = lastFocusNormY,
+                    hasUserTapFocus = hasUserTapFocus,
+                    settings = settings,
+                    onProgress = { done, total ->
+                        runOnUiThread {
+                            shutterRing.updateCaptureProgress(done.toFloat() / total.toFloat())
+                            statusText.text = "RAW10 ID5 • ($done/$total)"
+                        }
+                    },
+                    onProcessingStart = {
+                        runOnUiThread {
+                            shutterRing.startProcessingSpin()
+                            statusText.text = "Rust 10-bit RAW HDR+ İşleniyor..."
+                        }
+                    },
+                    onTelemetry = { info -> telemetryRef.set(info) }
+                )
+
+                res.onSuccess { jpegBytes ->
+                    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    saveJpegBytesToGallery(jpegBytes, "S25U_RAW10_NIGHT_$ts.jpg", telemetryRef.get())
+                    runOnUiThread { bindCurrentMode() }
+                }.onFailure { err ->
+                    Log.e(TAG, "RAW10 Night Sight başarısız, YUV yedeğe geçiliyor", err)
+                    val errMsg = err.message ?: err.javaClass.simpleName
+                    runOnUiThread {
+                        isCapturingPhoto = false
+                        shutterRing.stopAndHide()
+                        shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                        Toast.makeText(this@HardwareAutoCameraActivity, "RAW10 yedek moda geçiyor ($errMsg)", Toast.LENGTH_SHORT).show()
+                        captureTrueYuvBurstMfnr(
+                            frameCount = 8,
+                            rustMode = RustComputationalBridge.MODE_NIGHT_HDR,
+                            prefix = "S25U_NIGHT8",
+                            uiTitle = "Night Sight Yedek",
+                            useSelfieLight = false
+                        )
+                    }
+                }
+            }
+        }, 180L)
+    }
+
     private fun captureTrueYuvBurstMfnr(
         frameCount: Int,
         rustMode: Int,

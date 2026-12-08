@@ -1,5 +1,5 @@
 use crate::pipeline::analyzer::{analyze_rgba_preview, analyze_yuv_preview};
-use crate::pipeline::night::NightSession;
+use crate::pipeline::night::{NightSession, RawNightSession};
 use crate::pipeline::raw_hdr_merge::RawHdrSession;
 use crate::pipeline::super_res::SuperResSession;
 use crate::pipeline::perf::set_performance_profile;
@@ -820,5 +820,115 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_en
         JNI_TRUE
     } else {
         JNI_FALSE
+    }
+}
+
+
+// ==================== FAZ 41: 10/12-BIT BAYER RAW_SENSOR NIGHT SIGHT HDR+ ====================
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawNightCreateSession(
+    _env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+) -> jlong {
+    if width < 64 || height < 64 {
+        return 0;
+    }
+    let session = Box::new(RawNightSession::new(width as usize, height as usize));
+    Box::into_raw(session) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawNightAddFrame(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    raw_u16_le_buf: JByteBuffer,
+    row_stride_bytes: jint,
+    ev_offset: jfloat,
+) -> jboolean {
+    if handle == 0 || row_stride_bytes <= 0 {
+        return JNI_FALSE;
+    }
+    let ptr = match env.get_direct_buffer_address(&raw_u16_le_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&raw_u16_le_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let session = unsafe { &mut *(handle as *mut RawNightSession) };
+    let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
+    if session.add_raw16_frame(slice, row_stride_bytes as usize, ev_offset) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawNightFinalizeToRgbaAndFree(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    out_rgba_buf: JByteBuffer,
+    cfa_pattern: jint,
+    bl0: jfloat,
+    bl1: jfloat,
+    bl2: jfloat,
+    bl3: jfloat,
+    white_level: jfloat,
+    wb_r: jfloat,
+    wb_g: jfloat,
+    wb_b: jfloat,
+    c00: jfloat,
+    c01: jfloat,
+    c02: jfloat,
+    c10: jfloat,
+    c11: jfloat,
+    c12: jfloat,
+    c20: jfloat,
+    c21: jfloat,
+    c22: jfloat,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let session = unsafe { Box::from_raw(handle as *mut RawNightSession) };
+    let ptr = match env.get_direct_buffer_address(&out_rgba_buf) {
+        Ok(p) => p,
+        Err(_) => return JNI_FALSE,
+    };
+    let cap = match env.get_direct_buffer_capacity(&out_rgba_buf) {
+        Ok(c) => c,
+        Err(_) => return JNI_FALSE,
+    };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    if session.finalize_to_rgba(
+        out_slice,
+        cfa_pattern,
+        [bl0, bl1, bl2, bl3],
+        white_level,
+        [wb_r, wb_g, wb_b],
+        [c00, c01, c02, c10, c11, c12, c20, c21, c22],
+    ) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_rawNightAbortSession(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe {
+            let _ = Box::from_raw(handle as *mut RawNightSession);
+        }
     }
 }
