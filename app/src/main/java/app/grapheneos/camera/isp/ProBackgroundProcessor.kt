@@ -10,6 +10,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -87,6 +88,27 @@ object ProBackgroundProcessor {
         }
     }
 
+    private fun notifyMediaUpdated(appCtx: Context, uri: Uri) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val cv = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
+                }
+                try { appCtx.contentResolver.update(uri, cv, null, null) } catch (_: Exception) {}
+            }
+            appCtx.contentResolver.notifyChange(uri, null)
+            var filePath: String? = null
+            appCtx.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    filePath = c.getString(0)
+                }
+            }
+            if (!filePath.isNullOrBlank()) {
+                MediaScannerConnection.scanFile(appCtx, arrayOf(filePath), null, null)
+            }
+        } catch (_: Throwable) {}
+    }
+
     fun enqueuePhoto(
         context: Context,
         uri: Uri,
@@ -96,7 +118,7 @@ object ProBackgroundProcessor {
         settings: CameraSettingsStore,
         onCompleted: (usedAi: Boolean, summary: String) -> Unit
     ) {
-        if (!settings.bgProProcessingEnabled || !RustComputationalBridge.isNativeReady) return
+        if (!settings.isBackgroundEnhanceActive() || !RustComputationalBridge.isNativeReady) return
         val appCtx = context.applicationContext
         val useAi = settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()
         val apiKey = if (useAi) settings.getGeminiApiKey() else ""
@@ -171,7 +193,8 @@ object ProBackgroundProcessor {
                     null
                 }
 
-                val d = aiDirectives ?: GeminiAiDirectorClient.defaultLocalPhotoPreset(
+                val d = aiDirectives ?: GeminiAiDirectorClient.analyzeLocalPhotoSceneDirectives(
+                    bmp = bmp,
                     isFront = isFront,
                     isNight = isNight,
                     isPortrait = isPortrait
@@ -215,32 +238,46 @@ object ProBackgroundProcessor {
                     proNote = if (actuallyUsedAi) "GeminiAI:${d.note}" else "RustPro:${d.note}"
                 )
 
-                // Atomik güncelleme: aynı MediaStore kaydını güncelle (galeride çift kopya birikmez!)
+                // Atomik MediaStore güncellemesi:
+                // 1) Önce doğrudan "wt" ile yaz (yayınlanmış öğede IS_PENDING=1 Android 11+ üzerinde hata fırlatabildiği için!)
+                // 2) Başarısız olursa IS_PENDING=1 -> "wt" -> IS_PENDING=0 dene
+                // 3) O da engellenirse yeni _PRO kaydı açıp M3eLaunchGuard.lastCapturedUri'yi güncelle!
+                var finalUri: Uri = uri
                 var overwritten = false
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        appCtx.contentResolver.update(
-                            uri,
-                            ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 1) },
-                            null,
-                            null
-                        )
-                    }
                     appCtx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
                         os.write(outBytes)
                         os.flush()
                         overwritten = true
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        appCtx.contentResolver.update(
-                            uri,
-                            ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
-                            null,
-                            null
-                        )
+                } catch (_: Exception) {}
+
+                if (!overwritten) {
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            appCtx.contentResolver.update(
+                                uri,
+                                ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 1) },
+                                null,
+                                null
+                            )
+                        }
+                        appCtx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                            os.write(outBytes)
+                            os.flush()
+                            overwritten = true
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            appCtx.contentResolver.update(
+                                uri,
+                                ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+                                null,
+                                null
+                            )
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Yerinde güncelleme engellendi, _PRO kopya kaydediliyor", e)
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Yerinde güncelleme engellendi, _PRO kopya kaydediliyor", e)
                 }
 
                 if (!overwritten) {
@@ -250,15 +287,38 @@ object ProBackgroundProcessor {
                         put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera")
+                            put(MediaStore.Images.Media.IS_PENDING, 1)
                         }
                     }
                     appCtx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)?.let { newUri ->
-                        appCtx.contentResolver.openOutputStream(newUri)?.use { it.write(outBytes) }
+                        appCtx.contentResolver.openOutputStream(newUri)?.use { os ->
+                            os.write(outBytes)
+                            os.flush()
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            appCtx.contentResolver.update(
+                                newUri,
+                                ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+                                null,
+                                null
+                            )
+                        }
+                        finalUri = newUri
                     }
                 }
 
-                Log.i(TAG, "Arka plan Pro fotoğraf tamamlandı (AI=$actuallyUsedAi, note=${d.note})")
-                onCompleted(actuallyUsedAi, d.note)
+                if (M3eLaunchGuard.lastCapturedUri == uri) {
+                    M3eLaunchGuard.lastCapturedUri = finalUri
+                }
+                notifyMediaUpdated(appCtx, finalUri)
+
+                val summaryText = if (useAi && !actuallyUsedAi) {
+                    "${d.note} (AI çevrimdışı -> Yerel Pro)"
+                } else {
+                    d.note
+                }
+                Log.i(TAG, "Arka plan Pro fotoğraf tamamlandı (AI=$actuallyUsedAi, uri=$finalUri, note=$summaryText)")
+                onCompleted(actuallyUsedAi, summaryText)
             } catch (t: Throwable) {
                 Log.e(TAG, "Arka plan fotoğraf işleme hatası (orijinal korundu)", t)
             } finally {
@@ -276,7 +336,7 @@ object ProBackgroundProcessor {
         settings: CameraSettingsStore,
         onCompleted: (usedAi: Boolean, summary: String) -> Unit
     ) {
-        if (!settings.bgProProcessingEnabled) return
+        if (!settings.isBackgroundEnhanceActive()) return
         val appCtx = context.applicationContext
         val useAi = settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()
         val apiKey = if (useAi) settings.getGeminiApiKey() else ""
@@ -293,86 +353,134 @@ object ProBackgroundProcessor {
                     ongoing = true
                 )
 
-                if (useAi && apiKey.isNotEmpty()) {
-                    val ret = MediaMetadataRetriever()
-                    try {
-                        ret.setDataSource(appCtx, uri)
-                        val durMs = ret.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                        val t1 = (durMs * 250L).coerceAtLeast(0L) // ~%25 (us)
-                        val t2 = (durMs * 700L).coerceAtLeast(0L) // ~%70 (us)
-                        ret.getFrameAtTime(t1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { keyframes.add(it) }
-                        if (durMs > 1500L) {
-                            ret.getFrameAtTime(t2, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { keyframes.add(it) }
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        try { ret.release() } catch (_: Exception) {}
+                // Hem AI hem Yerel Sahne-Uyarlamalı Pro Video için anahtar kare çıkar
+                val ret = MediaMetadataRetriever()
+                try {
+                    ret.setDataSource(appCtx, uri)
+                    val durMs = ret.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    val t1 = (durMs * 250L).coerceAtLeast(0L)
+                    val t2 = (durMs * 700L).coerceAtLeast(0L)
+                    ret.getFrameAtTime(t1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { keyframes.add(it) }
+                    if (useAi && durMs > 1500L) {
+                        ret.getFrameAtTime(t2, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { keyframes.add(it) }
                     }
+                } catch (_: Exception) {
+                } finally {
+                    try { ret.release() } catch (_: Exception) {}
                 }
 
-                val aiGrade = if (useAi && keyframes.isNotEmpty()) {
+                val aiGrade = if (useAi && apiKey.isNotEmpty() && keyframes.isNotEmpty()) {
                     GeminiAiDirectorClient.analyzeVideoKeyframesForGrade(apiKey, modelId, keyframes, isFront)
                 } else {
                     null
                 }
+                val grade = aiGrade ?: GeminiAiDirectorClient.analyzeLocalVideoKeyframesForGrade(keyframes, isFront)
+                val actuallyUsedAi = (aiGrade != null)
                 keyframes.forEach { try { it.recycle() } catch (_: Exception) {} }
                 keyframes.clear()
 
-                val grade = aiGrade ?: GeminiAiDirectorClient.defaultLocalVideoPreset(isFront)
-                val actuallyUsedAi = (aiGrade != null)
-
-                val tmpOut = ProVideoGpuEnhancer.enhanceVideoToTempFile(appCtx, uri, grade) ?: return@execute
-                try {
-                    var overwritten = false
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            appCtx.contentResolver.update(
-                                uri,
-                                ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 1) },
-                                null,
-                                null
-                            )
-                        }
-                        appCtx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
-                            FileInputStream(tmpOut).use { fis -> fis.copyTo(os, 65536) }
-                            os.flush()
-                            overwritten = true
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            appCtx.contentResolver.update(
-                                uri,
-                                ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
-                                null,
-                                null
-                            )
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Video yerinde güncellenemedi, _PRO.mp4 kaydediliyor", e)
+                when (val res = ProVideoGpuEnhancer.enhanceVideoWithStatus(appCtx, uri, grade)) {
+                    is ProVideoGpuEnhancer.VideoEnhanceResult.SkippedHdr10Bit -> {
+                        Log.i(TAG, "10-bit HLG HDR video kayıpsız korundu.")
+                        onCompleted(false, "10-bit HLG HDR Kayıpsız Korundu")
+                        return@execute
                     }
+                    is ProVideoGpuEnhancer.VideoEnhanceResult.SkippedTooLong -> {
+                        onCompleted(false, ">90sn Orijinal Korundu")
+                        return@execute
+                    }
+                    is ProVideoGpuEnhancer.VideoEnhanceResult.Failed -> {
+                        onCompleted(false, "Orijinal Video Korundu")
+                        return@execute
+                    }
+                    is ProVideoGpuEnhancer.VideoEnhanceResult.Success -> {
+                        val tmpOut = res.file
+                        try {
+                            var finalUri: Uri = uri
+                            var overwritten = false
+                            try {
+                                appCtx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                                    FileInputStream(tmpOut).use { fis -> fis.copyTo(os, 65536) }
+                                    os.flush()
+                                    overwritten = true
+                                }
+                            } catch (_: Exception) {}
 
-                    if (!overwritten) {
-                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                        val cv = ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, "S25U_VID_PRO_${ts}.mp4")
-                            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Camera")
+                            if (!overwritten) {
+                                try {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        appCtx.contentResolver.update(
+                                            uri,
+                                            ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 1) },
+                                            null,
+                                            null
+                                        )
+                                    }
+                                    appCtx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                                        FileInputStream(tmpOut).use { fis -> fis.copyTo(os, 65536) }
+                                        os.flush()
+                                        overwritten = true
+                                    }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        appCtx.contentResolver.update(
+                                            uri,
+                                            ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
+                                            null,
+                                            null
+                                        )
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Video yerinde güncellenemedi, _PRO.mp4 kaydediliyor", e)
+                                }
                             }
-                        }
-                        appCtx.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)?.let { newUri ->
-                            appCtx.contentResolver.openOutputStream(newUri)?.use { os ->
-                                FileInputStream(tmpOut).use { fis -> fis.copyTo(os, 65536) }
+
+                            if (!overwritten) {
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                val cv = ContentValues().apply {
+                                    put(MediaStore.MediaColumns.DISPLAY_NAME, "S25U_VID_PRO_${ts}.mp4")
+                                    put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Camera")
+                                        put(MediaStore.Video.Media.IS_PENDING, 1)
+                                    }
+                                }
+                                appCtx.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)?.let { newUri ->
+                                    appCtx.contentResolver.openOutputStream(newUri)?.use { os ->
+                                        FileInputStream(tmpOut).use { fis -> fis.copyTo(os, 65536) }
+                                        os.flush()
+                                    }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        appCtx.contentResolver.update(
+                                            newUri,
+                                            ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
+                                            null,
+                                            null
+                                        )
+                                    }
+                                    finalUri = newUri
+                                }
                             }
+
+                            if (M3eLaunchGuard.lastCapturedUri == uri) {
+                                M3eLaunchGuard.lastCapturedUri = finalUri
+                            }
+                            notifyMediaUpdated(appCtx, finalUri)
+
+                            val summaryText = if (useAi && !actuallyUsedAi) {
+                                "${grade.note} (AI çevrimdışı -> Yerel Pro)"
+                            } else {
+                                grade.note
+                            }
+                            Log.i(TAG, "Arka plan Pro video tamamlandı (AI=$actuallyUsedAi, uri=$finalUri, note=$summaryText)")
+                            onCompleted(actuallyUsedAi, summaryText)
+                        } finally {
+                            try { tmpOut.delete() } catch (_: Exception) {}
                         }
                     }
-
-                    Log.i(TAG, "Arka plan Pro video tamamlandı (AI=$actuallyUsedAi, note=${grade.note})")
-                    onCompleted(actuallyUsedAi, grade.note)
-                } finally {
-                    try { tmpOut.delete() } catch (_: Exception) {}
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Arka plan video işleme hatası (orijinal korundu)", t)
+                onCompleted(false, "Orijinal Video Korundu")
             } finally {
                 keyframes.forEach { try { it.recycle() } catch (_: Exception) {} }
                 pendingCount.decrementAndGet().coerceAtLeast(0)

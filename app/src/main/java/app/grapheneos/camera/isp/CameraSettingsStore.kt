@@ -74,14 +74,34 @@ class CameraSettingsStore(context: Context) {
                 .putBoolean("root_oryon_boost", keepOryon)
                 .putBoolean("bg_pro_processing_enabled", false)
                 .putBoolean("gemini_ai_enhance_enabled", false)
-                .putString("gemini_model", "gemini-2.5-flash")
-                .putInt("settings_schema_version", 33)
+                .putString("gemini_model", "auto")
+                .putInt("settings_schema_version", 34)
                 .commit()
         } else if (curVer < 33) {
             prefs.edit()
                 .putBoolean("bg_pro_processing_enabled", false)
-                .putString("gemini_model", prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash")
-                .putInt("settings_schema_version", 33)
+                .putString("gemini_model", "auto")
+                .putInt("settings_schema_version", 34)
+                .commit()
+        } else if (curVer < 34) {
+            val oldModel = (prefs.getString("gemini_model", "auto") ?: "auto").trim()
+            val migratedModel = if (
+                oldModel.isEmpty() ||
+                oldModel.startsWith("gemini-2.5") ||
+                oldModel.startsWith("gemini-2.0") ||
+                oldModel.startsWith("gemini-1.5") ||
+                oldModel.startsWith("gemini-1.0")
+            ) {
+                "auto"
+            } else {
+                oldModel
+            }
+            val aiOn = prefs.getBoolean("gemini_ai_enhance_enabled", false)
+            val bgOn = prefs.getBoolean("bg_pro_processing_enabled", false) || aiOn
+            prefs.edit()
+                .putString("gemini_model", migratedModel)
+                .putBoolean("bg_pro_processing_enabled", bgOn)
+                .putInt("settings_schema_version", 34)
                 .commit()
         }
     }
@@ -173,11 +193,14 @@ class CameraSettingsStore(context: Context) {
         set(v) = prefs.edit().putBoolean("gemini_ai_enhance_enabled", v).apply()
 
     var geminiModel: String
-        get() = prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
+        get() = prefs.getString("gemini_model", "auto") ?: "auto"
         set(v) {
-            val clean = v.trim().ifEmpty { "gemini-2.5-flash" }
+            val clean = v.trim().ifEmpty { "auto" }
             prefs.edit().putString("gemini_model", clean).apply()
         }
+
+    fun isBackgroundEnhanceActive(): Boolean =
+        bgProProcessingEnabled || (geminiAiEnhanceEnabled && hasGeminiApiKey())
 
     private fun getOrCreateKeyStoreAesKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }

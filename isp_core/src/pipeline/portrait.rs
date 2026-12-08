@@ -2075,16 +2075,17 @@ pub fn enhance_pro_master_in_place(
                         }
                     }
 
-                    // Yerel mikro-kontrast (siyah tabanına dokunmaz!)
-                    let ratio = (yv / local_y.max(0.015)).clamp(0.65, 1.45);
-                    let mid_gate = smoothstep(0.012, 0.055, yv) * (1.0 - smoothstep(0.70, 0.94, yv));
-                    let clarity_mult = 1.0 + (ratio - 1.0) * clarity * mid_gate;
+                    // Yerel mikro-kontrast + derin siyah çapası (pusu temizler, siyah tabanını bozmaz!)
+                    let ratio = (yv / local_y.max(0.015)).clamp(0.62, 1.48);
+                    let mid_gate = smoothstep(0.008, 0.045, yv) * (1.0 - smoothstep(0.72, 0.95, yv));
+                    let clarity_mult = 1.0 + (ratio - 1.0) * (clarity * 1.25) * mid_gate;
 
-                    // Pürüzsüz gölge açma
-                    let dark_w = 1.0 - smoothstep(0.015, 0.22, local_y);
-                    let sh_mult = 1.0 + sh_lift * dark_w * smoothstep(0.004, 0.025, yv);
+                    // Pürüzsüz gölge açma + ince optik S-kontrastı
+                    let dark_w = 1.0 - smoothstep(0.015, 0.24, local_y);
+                    let sh_mult = 1.0 + sh_lift * dark_w * smoothstep(0.003, 0.022, yv);
+                    let black_anchor = 1.0 - 0.045 * (1.0 - smoothstep(0.002, 0.018, yv));
 
-                    let y_adj = yv * clarity_mult * sh_mult;
+                    let y_adj = yv * clarity_mult * sh_mult * black_anchor;
                     let y_out = if y_adj <= shoulder {
                         y_adj
                     } else {
@@ -2117,9 +2118,58 @@ pub fn enhance_pro_master_in_place(
                 }
             });
 
-        // 3. 2-Ölçekli Gürültü-Kapılı Optik PSF Dekonvolüsyon (1px + 2px) + Gölge Chroma Temizliği
-        //    - Arka kamerada uzamsal luma bulanıklaştırma %0'dır!
-        //    - Ön kamerada cilt bölgesinde aşırı keskinleştirme kısıtlanır (gözenekler doğal kalır).
+        // 3. Gerçek Kalıntı Gürültü Ölçümü (Immerkaer p15) + 2-Ölçekli Optik PSF Dekonvolüsyon + Cilt-Korumalı Canlılık
+        //    - Arka kamerada uzamsal luma bulanıklaştırma %0'dır (Invariant #5)!
+        //    - Temiz karelerde ince doku kapısı otomatik açılır; gürültülü karelerde kumlanma büyütülmez.
+        let im_bh = (height - 2) / 32;
+        let im_bw = (width - 2) / 32;
+        let mut block_sigmas: Vec<f32> = Vec::with_capacity(im_bh * im_bw);
+        for by in 0..im_bh {
+            let y0 = 1 + by * 32;
+            for bx in 0..im_bw {
+                let x0 = 1 + bx * 32;
+                let mut s_imm = 0.0f32;
+                let mut s_y = 0.0f32;
+                let mut cnt = 0u32;
+                let mut py = y0;
+                while py + 1 < y0 + 32 && py + 1 < height {
+                    let rp = (py - 1) * width;
+                    let rc = py * width;
+                    let rn = (py + 1) * width;
+                    let mut px = x0;
+                    while px + 1 < x0 + 32 && px + 1 < width {
+                        let yv = y_plane[rc + px];
+                        s_y += yv;
+                        let iv = (4.0 * yv
+                            - 2.0 * (y_plane[rp + px] + y_plane[rn + px] + y_plane[rc + px - 1] + y_plane[rc + px + 1])
+                            + (y_plane[rp + px - 1] + y_plane[rp + px + 1] + y_plane[rn + px - 1] + y_plane[rn + px + 1]))
+                            .abs()
+                            * 0.208885;
+                        s_imm += iv;
+                        cnt += 1;
+                        px += 2;
+                    }
+                    py += 2;
+                }
+                if cnt > 0 {
+                    let my = s_y / cnt as f32;
+                    if my > 12.0 && my < 225.0 {
+                        block_sigmas.push(s_imm / cnt as f32);
+                    }
+                }
+            }
+        }
+        let res_sigma = if block_sigmas.is_empty() {
+            0.85f32
+        } else {
+            block_sigmas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            block_sigmas[((block_sigmas.len() as f32 * 0.15) as usize).min(block_sigmas.len() - 1)]
+        };
+        let g1_lo = (1.15 * res_sigma).clamp(0.65, 2.80);
+        let g1_hi = (2.60 * res_sigma).clamp(1.65, 5.40);
+        let g2_lo = (1.30 * res_sigma).clamp(0.85, 3.20);
+        let g2_hi = (2.90 * res_sigma).clamp(2.00, 6.00);
+
         rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, out_row)| {
             let r_off = y * width;
             for x in 0..width {
@@ -2128,18 +2178,15 @@ pub fn enhance_pro_master_in_place(
                 let mut cbf = cb_plane[idx];
                 let mut crf = cr_plane[idx];
 
+                // Cilt olasılığı (hem ön hem arka kamerada cilt tonunu aşırı keskinlik ve doygunluktan korur)
+                let d_cb_s = (cbf - (-14.0)) / 19.0;
+                let d_cr_s = (crf - 22.0) / 21.0;
+                let raw_skin = fast_exp_neg((d_cb_s * d_cb_s + d_cr_s * d_cr_s) * 0.75).clamp(0.0, 1.0);
+                let skin_w = if is_front { raw_skin } else { raw_skin * 0.65 };
+
                 let mut yf = yc;
                 if y >= 2 && y + 2 < height && x >= 2 && x + 2 < width {
-                    // Cilt olasılığı (ön kamerada aşırı dekonvolüsyonu yumuşatmak için)
-                    let skin_w = if is_front {
-                        let d_cb = (cbf - (-14.0)) / 19.0;
-                        let d_cr = (crf - 22.0) / 21.0;
-                        fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.75).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-
-                    if deconv > 0.02 && yc > 14.0 && yc < 242.0 {
+                    if deconv > 0.02 && yc > 10.0 && yc < 245.0 {
                         let b1 = 0.15
                             * (y_plane[idx - width]
                                 + y_plane[idx + width]
@@ -2159,13 +2206,13 @@ pub fn enhance_pro_master_in_place(
                                 + y_plane[idx + 2]);
                         let d2 = b1 - b2;
 
-                        let g1 = smoothstep(1.6, 3.8, d1.abs()) * (1.0 - smoothstep(24.0, 38.0, d1.abs()));
-                        let g2 = smoothstep(2.0, 4.5, d2.abs()) * (1.0 - smoothstep(26.0, 42.0, d2.abs()));
-                        let l_gate = smoothstep(14.0, 34.0, yc) * (1.0 - smoothstep(228.0, 246.0, yc));
-                        let skin_damp = 1.0 - 0.55 * skin_w;
+                        let g1 = smoothstep(g1_lo, g1_hi, d1.abs()) * (1.0 - smoothstep(26.0, 42.0, d1.abs()));
+                        let g2 = smoothstep(g2_lo, g2_hi, d2.abs()) * (1.0 - smoothstep(28.0, 46.0, d2.abs()));
+                        let l_gate = smoothstep(10.0, 28.0, yc) * (1.0 - smoothstep(230.0, 248.0, yc));
+                        let skin_damp = 1.0 - 0.52 * skin_w;
 
-                        let boost = ((d1 * 0.68 * g1 + d2 * 0.34 * g2) * deconv * l_gate * skin_damp)
-                            .clamp(-11.5, 11.5);
+                        let boost = ((d1 * 0.92 * g1 + d2 * 0.48 * g2) * deconv * l_gate * skin_damp)
+                            .clamp(-15.5, 15.5);
                         yf = (yc + boost).clamp(0.0, 255.0);
                     }
 
@@ -2186,6 +2233,15 @@ pub fn enhance_pro_master_in_place(
                         cbf = cbf * (1.0 - sh_blend) + (acb / wsum) * sh_blend;
                         crf = crf * (1.0 - sh_blend) + (acr / wsum) * sh_blend;
                     }
+                }
+
+                // Cilt-korumalı doğal mikro-canlılık (soluk renkleri canlandırır, doygun renkleri ve cildi taşırmaz)
+                if clarity > 0.08 && yf > 24.0 && yf < 236.0 {
+                    let chroma_mag = (cbf * cbf + crf * crf).sqrt();
+                    let sat_gate = smoothstep(3.0, 10.0, chroma_mag) * (1.0 - smoothstep(42.0, 74.0, chroma_mag));
+                    let vib = 1.0 + (clarity * 0.34).min(0.085) * sat_gate * (1.0 - 0.80 * skin_w);
+                    cbf *= vib;
+                    crf *= vib;
                 }
 
                 let fr = (yf + 1.5748 * crf).clamp(0.0, 255.0) as u8;

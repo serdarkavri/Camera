@@ -426,12 +426,9 @@ object M3eTheme {
             }
 
             var bmp: Bitmap? = null
-            if (targetUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    bmp = appCtx.contentResolver.loadThumbnail(targetUri, Size(sizePx, sizePx), null)
-                } catch (_: Exception) {}
-            }
-            if (bmp == null && targetUri != null && !isVideo) {
+            // Fotoğraflarda yerinde (in-place) Arka Plan Pro güncellemesi sonrası eski MediaStore thumbnail
+            // önbelleğine takılmamak için doğrudan güncel dosya akışından hızlı örneklemeli oku!
+            if (targetUri != null && !isVideo) {
                 try {
                     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     appCtx.contentResolver.openInputStream(targetUri)?.use {
@@ -450,6 +447,11 @@ object M3eTheme {
                             bmp = android.graphics.BitmapFactory.decodeStream(it, null, decOpts)
                         }
                     }
+                } catch (_: Exception) {}
+            }
+            if (bmp == null && targetUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    bmp = appCtx.contentResolver.loadThumbnail(targetUri, Size(sizePx, sizePx), null)
                 } catch (_: Exception) {}
             }
 

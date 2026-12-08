@@ -477,17 +477,77 @@ object M3eSettingsSheet {
         // ==================== 6. ARKA PLAN PRO İŞLEME & GEMINI AI ====================
         addSectionHeader("ARKA PLAN PRO İŞLEME & GEMINI AI")
 
-        addToggleRow(
-            title = "Arka Planda Pro İşleme (Foto + Video)",
-            subtitle = "Tüm modlarda çekilen fotoğraf ve videoları arka planda mikro-detay & renk motoruyla işler",
-            initial = settings.bgProProcessingEnabled
-        ) { settings.bgProProcessingEnabled = it }
+        var syncBgToggleVisual: ((Boolean) -> Unit)? = null
+        run {
+            var state = settings.bgProProcessingEnabled
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = M3eTheme.roundedRect(activity, Color.parseColor("#1D2026"), 14)
+                setPadding(M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 10))
+            }
+            val textCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            textCol.addView(TextView(activity).apply {
+                text = "Arka Planda Pro İşleme (Foto + Video)"
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(M3eTheme.TEXT_PRIMARY)
+            })
+            textCol.addView(TextView(activity).apply {
+                text = "Sahne-uyarlamalı Rust PSF optik dekonvolüsyon, renk dengesi ve SDR GPU video netlik motoru"
+                textSize = 10.8f
+                setTextColor(M3eTheme.TEXT_MUTED)
+            })
+            row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = M3eTheme.dp(activity, 10)
+            })
+            val pill = TextView(activity).apply {
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minWidth = M3eTheme.dp(activity, 56)
+                setPadding(M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 5))
+            }
+            fun renderBg() {
+                pill.text = if (state) "AÇIK" else "KAPALI"
+                pill.setTextColor(if (state) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_SECONDARY)
+                pill.background = M3eTheme.roundedRect(
+                    activity,
+                    if (state) M3eTheme.PRIMARY_CONTAINER else M3eTheme.SURFACE_DARK,
+                    14
+                )
+            }
+            renderBg()
+            syncBgToggleVisual = { newVal ->
+                state = newVal
+                renderBg()
+            }
+            row.addView(pill)
+            row.setOnClickListener {
+                state = !state
+                renderBg()
+                settings.bgProProcessingEnabled = state
+                if (!state && settings.geminiAiEnhanceEnabled) {
+                    settings.geminiAiEnhanceEnabled = false
+                }
+                onSettingsChanged(false)
+            }
+            content.addView(
+                row,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = M3eTheme.dp(activity, 7)
+                }
+            )
+        }
+
+        fun formatModelLabel(m: String): String =
+            if (m == "auto") "Oto En Yeni (Gemini 3/4)" else m
 
         val apiStatusSubtitle = TextView(activity).apply {
             text = if (settings.hasGeminiApiKey()) {
-                "${settings.geminiModel} • ${settings.getMaskedGeminiApiKey()}"
+                "${formatModelLabel(settings.geminiModel)} • ${settings.getMaskedGeminiApiKey()}"
             } else {
-                "Model: ${settings.geminiModel} • Anahtar girilmedi (yerel Rust + GPU aktif)"
+                "Model: ${formatModelLabel(settings.geminiModel)} • Anahtar girilmedi (yerel Sahne-Uyarlamalı Rust + GPU aktif)"
             }
             textSize = 10.8f
             setTextColor(if (settings.hasGeminiApiKey()) M3eTheme.STABILITY_GOOD else M3eTheme.TEXT_MUTED)
@@ -500,7 +560,7 @@ object M3eSettingsSheet {
                 setPadding(pad, M3eTheme.dp(activity, 10), pad, M3eTheme.dp(activity, 6))
             }
             val modelLabelTv = TextView(activity).apply {
-                text = "Gemini Modeli (Hazır Seçin veya Özel Yazın):"
+                text = "Gemini Modeli (Oto En Yeni 404 Korumalı veya Özel):"
                 textSize = 11.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(M3eTheme.SWITCH_ACTIVE)
@@ -509,7 +569,7 @@ object M3eSettingsSheet {
             box.addView(modelLabelTv)
 
             val modelInput = EditText(activity).apply {
-                hint = "gemini-2.5-flash"
+                hint = "auto (veya gemini-3.8-flash)"
                 setText(settings.geminiModel)
                 inputType = InputType.TYPE_CLASS_TEXT
                 setTextColor(Color.WHITE)
@@ -524,12 +584,12 @@ object M3eSettingsSheet {
             GeminiAiDirectorClient.RECOMMENDED_MODELS.forEachIndexed { idx, (mId, mShort) ->
                 val chip = TextView(activity).apply {
                     text = mShort.substringBefore(" (")
-                    textSize = 10.5f
+                    textSize = 10.0f
                     typeface = Typeface.DEFAULT_BOLD
                     gravity = Gravity.CENTER
                     setTextColor(M3eTheme.ON_PRIMARY_CONTAINER)
                     background = M3eTheme.roundedRect(activity, M3eTheme.PRIMARY_CONTAINER, 12)
-                    setPadding(M3eTheme.dp(activity, 6), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 6), M3eTheme.dp(activity, 5))
+                    setPadding(M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 5))
                     setOnClickListener { modelInput.setText(mId) }
                 }
                 chipsRow.addView(
@@ -558,7 +618,7 @@ object M3eSettingsSheet {
                 setSingleLine(true)
             }
             val hintTv = TextView(activity).apply {
-                text = "Anahtarınız AndroidKeyStore AES-GCM ile şifreli saklanır. Dilediğiniz Gemini model adını yazıp Test Et ile doğrulayabilirsiniz."
+                text = "'auto' seçiliyken hesabınızdaki en yeni Gemini 3 / 3.8 / 4 modeli /v1beta/models üzerinden canlı bulunur (404 hatası oluşmaz). Anahtarınız AndroidKeyStore AES-GCM ile şifrelenir."
                 textSize = 11f
                 setTextColor(M3eTheme.TEXT_MUTED)
                 setPadding(0, M3eTheme.dp(activity, 8), 0, 0)
@@ -573,23 +633,26 @@ object M3eSettingsSheet {
                 .setNegativeButton("Temizle") { _, _ ->
                     settings.setGeminiApiKey("")
                     settings.geminiAiEnhanceEnabled = false
-                    apiStatusSubtitle.text = "Anahtar silindi — yerel Rust + GPU Pro motoru aktif"
+                    apiStatusSubtitle.text = "Anahtar silindi — yerel Sahne-Uyarlamalı Rust + GPU Pro motoru aktif"
                     apiStatusSubtitle.setTextColor(M3eTheme.TEXT_MUTED)
                     Toast.makeText(activity, "Gemini API anahtarı temizlendi.", Toast.LENGTH_SHORT).show()
                 }
-                .setNeutralButton("Test Et", null)
+                .setNeutralButton("Test Et & Keşfet", null)
                 .setPositiveButton("Kaydet") { _, _ ->
-                    val chosenModel = modelInput.text.toString().trim().ifEmpty { "gemini-2.5-flash" }
+                    val chosenModel = modelInput.text.toString().trim().ifEmpty { "auto" }
                     settings.geminiModel = chosenModel
                     val entered = input.text.toString().trim()
                     settings.setGeminiApiKey(entered)
                     if (settings.hasGeminiApiKey()) {
-                        apiStatusSubtitle.text = "Kayıtlı Anahtar: ${settings.getMaskedGeminiApiKey()} (AndroidKeyStore şifreli)"
+                        settings.geminiAiEnhanceEnabled = true
+                        settings.bgProProcessingEnabled = true
+                        syncBgToggleVisual?.invoke(true)
+                        apiStatusSubtitle.text = "${formatModelLabel(chosenModel)} • ${settings.getMaskedGeminiApiKey()} (Aktif)"
                         apiStatusSubtitle.setTextColor(M3eTheme.STABILITY_GOOD)
-                        Toast.makeText(activity, "Gemini API anahtarı şifreli kaydedildi.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activity, "Gemini AI ve Arka Plan Pro aktif edildi.", Toast.LENGTH_SHORT).show()
                     } else {
                         settings.geminiAiEnhanceEnabled = false
-                        apiStatusSubtitle.text = "Geçersiz/boş anahtar — yerel Rust + GPU Pro motoru aktif"
+                        apiStatusSubtitle.text = "Geçersiz/boş anahtar — yerel Sahne-Uyarlamalı Rust + GPU aktif"
                         apiStatusSubtitle.setTextColor(M3eTheme.TEXT_MUTED)
                     }
                 }
@@ -598,11 +661,15 @@ object M3eSettingsSheet {
             keyDialog.show()
             keyDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
                 val candidate = input.text.toString().trim()
-                val testModel = modelInput.text.toString().trim().ifEmpty { "gemini-2.5-flash" }
-                Toast.makeText(activity, "$testModel test ediliyor...", Toast.LENGTH_SHORT).show()
+                val testModel = modelInput.text.toString().trim().ifEmpty { "auto" }
+                Toast.makeText(activity, "Güncel Gemini modelleri sorgulanıyor...", Toast.LENGTH_SHORT).show()
                 Thread {
-                    val (ok, msg) = GeminiAiDirectorClient.testApiKey(candidate, testModel)
+                    val (ok, msg, resolvedModel) = GeminiAiDirectorClient.testApiKey(candidate, testModel)
                     activity.runOnUiThread {
+                        if (ok && resolvedModel.isNotEmpty() && testModel != "auto" && testModel != resolvedModel) {
+                            // Eski 404 veren model yazılıysa çalışan güncel modelle otomatik güncelle
+                            modelInput.setText(resolvedModel)
+                        }
                         Toast.makeText(activity, if (ok) "✓ $msg" else "✕ $msg", Toast.LENGTH_LONG).show()
                     }
                 }.start()
@@ -611,13 +678,17 @@ object M3eSettingsSheet {
 
         addToggleRow(
             title = "Gemini AI Görüntü & Video Geliştirme",
-            subtitle = "API anahtarı açıksa sahneyi analiz edip Rust ISP & GPU video parametrelerini optimize eder",
+            subtitle = "Güncel Gemini 3/4 modelleriyle sahneyi analiz edip Rust ISP & GPU video parametrelerini yönetir",
             initial = settings.geminiAiEnhanceEnabled
         ) { enabled ->
             settings.geminiAiEnhanceEnabled = enabled
-            if (enabled && !settings.hasGeminiApiKey()) {
-                Toast.makeText(activity, "Önce Gemini API anahtarınızı girin.", Toast.LENGTH_SHORT).show()
-                openGeminiApiKeyDialog()
+            if (enabled) {
+                settings.bgProProcessingEnabled = true
+                syncBgToggleVisual?.invoke(true)
+                if (!settings.hasGeminiApiKey()) {
+                    Toast.makeText(activity, "Önce Gemini API anahtarınızı girin.", Toast.LENGTH_SHORT).show()
+                    openGeminiApiKeyDialog()
+                }
             }
         }
 

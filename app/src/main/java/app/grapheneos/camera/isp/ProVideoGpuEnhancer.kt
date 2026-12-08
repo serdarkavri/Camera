@@ -80,9 +80,9 @@ object ProVideoGpuEnhancer {
             float y0 = luma(c);
             float det = y0 - luma(avg4);
             float ad = abs(det);
-            float gate = smoothstep(0.008, 0.022, ad) * (1.0 - smoothstep(0.11, 0.19, ad));
-            float lGate = smoothstep(0.06, 0.14, y0) * (1.0 - smoothstep(0.88, 0.97, y0));
-            float boost = clamp(det * uClarity * gate * lGate, -0.045, 0.045);
+            float gate = smoothstep(0.005, 0.016, ad) * (1.0 - smoothstep(0.12, 0.21, ad));
+            float lGate = smoothstep(0.05, 0.13, y0) * (1.0 - smoothstep(0.89, 0.98, y0));
+            float boost = clamp(det * (uClarity * 1.35) * gate * lGate, -0.068, 0.068);
             c = clamp(c + vec3(boost), 0.0, 1.0);
 
             // Beyaz dengesi & pozlama
@@ -112,14 +112,28 @@ object ProVideoGpuEnhancer {
         }
     """
 
-    /**
-     * Başarılı olursa işlenmiş geçici MP4 dosyasını döner; 10-bit HDR ise veya atlanırsa `null` döner.
-     */
+    sealed class VideoEnhanceResult {
+        data class Success(val file: File) : VideoEnhanceResult()
+        object SkippedHdr10Bit : VideoEnhanceResult()
+        object SkippedTooLong : VideoEnhanceResult()
+        data class Failed(val reason: String) : VideoEnhanceResult()
+    }
+
     fun enhanceVideoToTempFile(
         context: Context,
         inputUri: Uri,
         directives: GeminiAiDirectorClient.VideoGradeDirectives
-    ): File? {
+    ): File? = (enhanceVideoWithStatus(context, inputUri, directives) as? VideoEnhanceResult.Success)?.file
+
+    /**
+     * Başarılı olursa işlenmiş geçici MP4 dosyasını `Success(file)` olarak döner;
+     * 10-bit HLG/PQ HDR veya >90sn kliplerde açık durum kodu döner (arayüz asla kuyrukta asılı kalmaz!).
+     */
+    fun enhanceVideoWithStatus(
+        context: Context,
+        inputUri: Uri,
+        directives: GeminiAiDirectorClient.VideoGradeDirectives
+    ): VideoEnhanceResult {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -144,7 +158,7 @@ object ProVideoGpuEnhancer {
             // Pil ve depolama koruması: 90 saniyeden uzun kliplerde arka plan yeniden kodlamasını atla
             if (durationMs > 90_000L) {
                 Log.i(TAG, "Video 90sn'den uzun ($durationMs ms), orijinal korunuyor.")
-                return null
+                return VideoEnhanceResult.SkippedTooLong
             }
 
             extractor.setDataSource(context, inputUri, null)
@@ -165,13 +179,13 @@ object ProVideoGpuEnhancer {
                 }
             }
 
-            val vFmt = videoFormat ?: return null
+            val vFmt = videoFormat ?: return VideoEnhanceResult.Failed("Video kanalı yok")
             // 10-bit HLG (7) / PQ (6) HDR koruması: 8-bit SDR GLES shader ile 10-bit HDR videoyu ASLA bozma!
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && vFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                 val transfer = vFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
                 if (transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
                     Log.i(TAG, "10-bit HDR (transfer=$transfer) tespit edildi, orijinal 10-bit kayıt korunuyor.")
-                    return null
+                    return VideoEnhanceResult.SkippedHdr10Bit
                 }
             }
 
@@ -182,11 +196,13 @@ object ProVideoGpuEnhancer {
             } else {
                 30
             }
-            val bitrate = if (width >= 3800 || height >= 3800) {
-                if (fps >= 55) 48_000_000 else 36_000_000
+            val origBitrate = if (vFmt.containsKey(MediaFormat.KEY_BIT_RATE)) vFmt.getInteger(MediaFormat.KEY_BIT_RATE) else 0
+            val defaultBitrate = if (width >= 3800 || height >= 3800) {
+                if (fps >= 55) 52_000_000 else 42_000_000
             } else {
-                if (fps >= 55) 22_000_000 else 16_000_000
+                if (fps >= 55) 26_000_000 else 20_000_000
             }
+            val bitrate = maxOf(origBitrate, defaultBitrate)
 
             val outFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -209,7 +225,7 @@ object ProVideoGpuEnhancer {
             val outSurf = OutputSurfaceHelper(shader.textureId)
             frameSync = outSurf
 
-            val decMime = vFmt.getString(MediaFormat.KEY_MIME) ?: return null
+            val decMime = vFmt.getString(MediaFormat.KEY_MIME) ?: return VideoEnhanceResult.Failed("MIME yok")
             val dec = MediaCodec.createDecoderByType(decMime)
             decoder = dec
             dec.configure(vFmt, outSurf.surface, null, 0)
@@ -328,14 +344,14 @@ object ProVideoGpuEnhancer {
             muxer = null
 
             if (outFile.exists() && outFile.length() > 16_384L) {
-                return outFile
+                return VideoEnhanceResult.Success(outFile)
             }
             outFile.delete()
-            return null
+            return VideoEnhanceResult.Failed("Çıktı boş")
         } catch (e: Exception) {
             Log.w(TAG, "GPU video geliştirme atlandı (orijinal korunuyor)", e)
             try { outFile.delete() } catch (_: Exception) {}
-            return null
+            return VideoEnhanceResult.Failed(e.javaClass.simpleName)
         } finally {
             try { decoder?.stop(); decoder?.release() } catch (_: Exception) {}
             try { encoder?.stop(); encoder?.release() } catch (_: Exception) {}

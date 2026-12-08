@@ -456,12 +456,19 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         if (hasCameraPermission()) {
             initCameraStack()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9402)
+            }
         } else {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO),
-                REQ_PERMS
-            )
+            val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            }
+            ActivityCompat.requestPermissions(this, perms, REQ_PERMS)
         }
     }
 
@@ -1798,8 +1805,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             }
             M3eLaunchGuard.lastCapturedUri = uri
             M3eLaunchGuard.lastCapturedIsVideo = false
-            val wantBgOnThisFrame = settings.bgProProcessingEnabled &&
-                (photoSubMode != PhotoSubMode.NIGHT || (settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()))
+            val wantBgOnThisFrame = settings.isBackgroundEnhanceActive()
             if (wantBgOnThisFrame) {
                 val frontNow = (lensFacing == CameraSelector.LENS_FACING_FRONT)
                 val nightNow = (photoSubMode == PhotoSubMode.NIGHT)
@@ -1815,7 +1821,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
                             if (!isCapturingPhoto && !isRecording) {
-                                statusText.text = if (usedAi) "Gemini AI • $summary" else "Pro İşlendi • $summary"
+                                statusText.text = if (usedAi) "✓ Gemini AI • $summary" else "✓ Pro İşlendi • $summary"
                             }
                             M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
                         }
@@ -1823,12 +1829,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
         }
+        val bgQueued = (uri != null && settings.isBackgroundEnhanceActive())
         runOnUiThread {
             deactivateSelfieIllumination()
             isCapturingPhoto = false
             shutterRing.stopAndHide()
             shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
-            statusText.text = "Kaydedildi • $label"
+            statusText.text = if (bgQueued) "Kaydedildi • $label (Pro İşleniyor...)" else "Kaydedildi • $label"
             M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
         }
     }
@@ -1888,10 +1895,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     deactivateSelfieIllumination()
                     isCapturingPhoto = false
                     shutterOuter.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                    val bgActiveNow = settings.isBackgroundEnhanceActive()
                     output.savedUri?.let { savedUri ->
                         M3eLaunchGuard.lastCapturedUri = savedUri
                         M3eLaunchGuard.lastCapturedIsVideo = false
-                        if (settings.bgProProcessingEnabled) {
+                        if (bgActiveNow) {
                             val frontNow = (lensFacing == CameraSelector.LENS_FACING_FRONT)
                             val nightNow = (photoSubMode == PhotoSubMode.NIGHT)
                             val portraitNow = (photoSubMode == PhotoSubMode.PORTRAIT)
@@ -1906,7 +1914,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                 runOnUiThread {
                                     if (!isFinishing && !isDestroyed) {
                                         if (!isCapturingPhoto && !isRecording) {
-                                            statusText.text = if (usedAi) "Gemini AI • $summary" else "Pro İşlendi • $summary"
+                                            statusText.text = if (usedAi) "✓ Gemini AI • $summary" else "✓ Pro İşlendi • $summary"
                                         }
                                         M3eTheme.loadLatestMediaThumbnail(
                                             this@HardwareAutoCameraActivity,
@@ -1918,7 +1926,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                             }
                         }
                     }
-                    statusText.text = "Kaydedildi • ${resolutionTier.label} HAL"
+                    statusText.text = if (bgActiveNow) {
+                        "Kaydedildi • ${resolutionTier.label} HAL (Pro İşleniyor...)"
+                    } else {
+                        "Kaydedildi • ${resolutionTier.label} HAL"
+                    }
                     M3eTheme.loadLatestMediaThumbnail(this@HardwareAutoCameraActivity, galleryThumbView, galleryVideoBadge)
                 }
 
@@ -2726,6 +2738,26 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                                         }
                                         M3eLaunchGuard.lastCapturedUri = uri
                                         M3eLaunchGuard.lastCapturedIsVideo = false
+                                        if (settings.isBackgroundEnhanceActive()) {
+                                            val frontNow = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+                                            ProBackgroundProcessor.enqueuePhoto(
+                                                context = this@HardwareAutoCameraActivity,
+                                                uri = uri,
+                                                isFront = frontNow,
+                                                isNight = false,
+                                                isPortrait = false,
+                                                settings = settings
+                                            ) { usedAi, summary ->
+                                                runOnUiThread {
+                                                    if (!isFinishing && !isDestroyed) {
+                                                        if (!isCapturingPhoto && !isRecording) {
+                                                            statusText.text = if (usedAi) "✓ Gemini AI • $summary" else "✓ Pro İşlendi • $summary"
+                                                        }
+                                                        M3eTheme.loadLatestMediaThumbnail(this@HardwareAutoCameraActivity, galleryThumbView, galleryVideoBadge)
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
 
                                     val label = if (resolutionTier == ResolutionTier.MP_200) {
@@ -3126,13 +3158,14 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         val savedVidUri = event.outputResults.outputUri
                         M3eLaunchGuard.lastCapturedUri = savedVidUri
                         M3eLaunchGuard.lastCapturedIsVideo = true
-                        statusText.text = if (settings.bgProProcessingEnabled) {
-                            "Video kaydedildi • Arka Plan Pro Kuyruğunda"
+                        val bgVidActive = settings.isBackgroundEnhanceActive()
+                        statusText.text = if (bgVidActive) {
+                            "Video kaydedildi • Arka Plan Pro İşleniyor..."
                         } else {
                             "Video kaydedildi • $resTag ${selectedFps}fps"
                         }
                         M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
-                        if (settings.bgProProcessingEnabled && savedVidUri != Uri.EMPTY) {
+                        if (bgVidActive && savedVidUri != Uri.EMPTY) {
                             val frontVid = (lensFacing == CameraSelector.LENS_FACING_FRONT)
                             ProBackgroundProcessor.enqueueVideo(
                                 context = this,
@@ -3142,7 +3175,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                             ) { usedAi, summary ->
                                 runOnUiThread {
                                     if (!isFinishing && !isDestroyed && !isRecording) {
-                                        statusText.text = if (usedAi) "Gemini AI Video • $summary" else "Pro Video • $summary"
+                                        statusText.text = if (usedAi) "✓ Gemini AI Video • $summary" else "✓ Pro Video • $summary"
                                         M3eTheme.loadLatestMediaThumbnail(this, galleryThumbView, galleryVideoBadge)
                                     }
                                 }
