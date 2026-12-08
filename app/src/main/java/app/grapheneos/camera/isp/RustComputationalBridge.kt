@@ -208,7 +208,10 @@ object RustComputationalBridge {
         c12: Float,
         c20: Float,
         c21: Float,
-        c22: Float
+        c22: Float,
+        lscBuffer: ByteBuffer,
+        lscCols: Int,
+        lscRows: Int
     ): Boolean
     external fun rawNightAbortSession(handle: Long)
 }

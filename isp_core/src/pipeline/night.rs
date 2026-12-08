@@ -1880,7 +1880,7 @@ impl RawNightSession {
                 }
             });
 
-            // 1/4-scale perceptual sqrt-luma proxy for alignment & noise-immune sharpness
+            // 1/4-scale linear 2x2 block average in ADC units (black-level subtracted dynamically during alignment)
             let mut green_q = vec![0.0f32; q_w * q_h];
             green_q.par_chunks_mut(q_w).enumerate().for_each(|(qy, row)| {
                 let sy0 = (qy * 4).min(h - 2);
@@ -1895,9 +1895,14 @@ impl RawNightSession {
                             + raw[ro0 + sx1] as f32
                             + raw[ro1 + sx0] as f32
                             + raw[ro1 + sx1] as f32);
-                    row[qx] = avg.max(0.0).sqrt();
+                    row[qx] = avg.max(0.0);
                 }
             });
+
+            #[inline(always)]
+            fn sq_p(v: f32) -> f32 {
+                (v - 64.0).max(0.0).sqrt()
+            }
 
             let y0 = q_h / 5;
             let y1 = (q_h * 4) / 5;
@@ -1918,10 +1923,10 @@ impl RawNightSession {
                                 continue;
                             }
                             let idx = y * q_w + x;
-                            let gx = (green_q[idx - q_w + 1] + 2.0 * green_q[idx + 1] + green_q[idx + q_w + 1])
-                                - (green_q[idx - q_w - 1] + 2.0 * green_q[idx - 1] + green_q[idx + q_w - 1]);
-                            let gy = (green_q[idx + q_w - 1] + 2.0 * green_q[idx + q_w] + green_q[idx + q_w + 1])
-                                - (green_q[idx - q_w - 1] + 2.0 * green_q[idx - q_w] + green_q[idx - q_w + 1]);
+                            let gx = (sq_p(green_q[idx - q_w + 1]) + 2.0 * sq_p(green_q[idx + 1]) + sq_p(green_q[idx + q_w + 1]))
+                                - (sq_p(green_q[idx - q_w - 1]) + 2.0 * sq_p(green_q[idx - 1]) + sq_p(green_q[idx + q_w - 1]));
+                            let gy = (sq_p(green_q[idx + q_w - 1]) + 2.0 * sq_p(green_q[idx + q_w]) + sq_p(green_q[idx + q_w + 1]))
+                                - (sq_p(green_q[idx - q_w - 1]) + 2.0 * sq_p(green_q[idx - q_w]) + sq_p(green_q[idx - q_w + 1]));
                             ls += (gx * gx + gy * gy) as f64;
                             lc += 1;
                         }
@@ -1967,14 +1972,20 @@ impl RawNightSession {
             i += 37;
         }
         if cnt > 200 && cur_sum > 1e-4 {
-            ((ref_sum / cur_sum) as f32).clamp(0.35, 6.0)
+            ((ref_sum / cur_sum) as f32).clamp(0.35, 8.5)
         } else {
             1.0
         }
     }
 
     /// Global shift on 1/4-scale green proxy -> returns EVEN full-res pixel shift (multiple of 4)
-    fn estimate_raw_global_shift(ref_f: &RawNightFrame, cur_f: &RawNightFrame, emp_gain: f32) -> (i32, i32) {
+    fn estimate_raw_global_shift(
+        ref_f: &RawNightFrame,
+        cur_f: &RawNightFrame,
+        emp_gain: f32,
+        bl_avg: f32,
+        inv_range: f32,
+    ) -> (i32, i32) {
         let qw = ref_f.q_w;
         let qh = ref_f.q_h;
         let max_q_shift = 16i32; // +-64 full-res pixels
@@ -1982,7 +1993,7 @@ impl RawNightSession {
         if qw <= margin * 2 + 4 || qh <= margin * 2 + 4 {
             return (0, 0);
         }
-        let sqrt_gain = emp_gain.sqrt().clamp(0.5, 2.5);
+        let gain_clamped = emp_gain.clamp(0.25, 8.5);
         let mut best_dx = 0i32;
         let mut best_dy = 0i32;
         let mut best_sad = f32::MAX;
@@ -1998,8 +2009,9 @@ impl RawNightSession {
                     let c_row = ((y as i32 + dy) as usize) * qw;
                     let mut x = margin;
                     while x < qw - margin {
-                        let rv = ref_f.green_q[r_row + x];
-                        let cv = cur_f.green_q[c_row + ((x as i32 + dx) as usize)] * sqrt_gain;
+                        let rv = ((ref_f.green_q[r_row + x] - bl_avg) * inv_range).max(0.0).sqrt();
+                        let cv_lin = ((cur_f.green_q[c_row + ((x as i32 + dx) as usize)] - bl_avg) * inv_range).max(0.0);
+                        let cv = (cv_lin * gain_clamped).min(1.12).sqrt();
                         sad += (rv - cv).abs();
                         x += 3;
                     }
@@ -2026,8 +2038,9 @@ impl RawNightSession {
                     let c_row = ((y as i32 + fdy) as usize) * qw;
                     let mut x = margin;
                     while x < qw - margin {
-                        let rv = ref_f.green_q[r_row + x];
-                        let cv = cur_f.green_q[c_row + ((x as i32 + fdx) as usize)] * sqrt_gain;
+                        let rv = ((ref_f.green_q[r_row + x] - bl_avg) * inv_range).max(0.0).sqrt();
+                        let cv_lin = ((cur_f.green_q[c_row + ((x as i32 + fdx) as usize)] - bl_avg) * inv_range).max(0.0);
+                        let cv = (cv_lin * gain_clamped).min(1.12).sqrt();
                         sad += (rv - cv).abs();
                         x += 2;
                     }
@@ -2061,7 +2074,7 @@ impl RawNightSession {
         let gdx = global_dx & !1;
         let gdy = global_dy & !1;
         let mut shifts = vec![(gdx, gdy); cols * rows];
-        let sqrt_gain = emp_gain.sqrt().clamp(0.45, 2.6);
+        let gain_clamped = emp_gain.clamp(0.25, 8.5);
 
         shifts.par_chunks_mut(cols).enumerate().for_each(|(ty, row_s)| {
             let ys = ty * tile_size;
@@ -2091,7 +2104,8 @@ impl RawNightSession {
                                     let cx = x as i32 + cdx;
                                     if cx >= 0 && (cx as usize) < w {
                                         let rv = ((ref_f.raw[ro + x] as f32 - bl_avg) * inv_range).max(0.0).sqrt();
-                                        let cv = ((cur_f.raw[co + cx as usize] as f32 - bl_avg) * inv_range).max(0.0).sqrt() * sqrt_gain;
+                                        let cv_lin = ((cur_f.raw[co + cx as usize] as f32 - bl_avg) * inv_range).max(0.0);
+                                        let cv = (cv_lin * gain_clamped).min(1.12).sqrt();
                                         sad += (rv - cv).abs();
                                         cnt += 1;
                                     }
@@ -2126,6 +2140,7 @@ impl RawNightSession {
         white_level: f32,
         wb: [f32; 3],
         ccm: [f32; 9],
+        lsc_opt: Option<(&[f32], usize, usize)>,
     ) -> bool {
         let w = self.width;
         let h = self.height;
@@ -2190,6 +2205,7 @@ impl RawNightSession {
             // 12x12 patch motion map for reference frame
             let (pq_w, pq_h, ref_patch_q) = build_raw_patch_q(&ref_frame.raw, w, h, bl_avg, inv_range);
             let tile_size = 64usize;
+            let mut max_short_gain = 1.0f32;
 
             // 3. Merge all other 10/12-bit RAW frames with 2x2 Bayer-phase-preserving alignment
             for (idx, cur_frame) in self.frames.iter().enumerate() {
@@ -2201,8 +2217,11 @@ impl RawNightSession {
                 if !is_short && cur_frame.sharpness < ref_frame.sharpness * 0.72 {
                     continue;
                 }
+                if is_short {
+                    max_short_gain = max_short_gain.max(emp_gain.clamp(1.0, 6.5));
+                }
 
-                let (gdx, gdy) = Self::estimate_raw_global_shift(ref_frame, cur_frame, emp_gain);
+                let (gdx, gdy) = Self::estimate_raw_global_shift(ref_frame, cur_frame, emp_gain, bl_avg, inv_range);
                 let (t_cols, t_rows, tile_shifts) = Self::estimate_raw_tile_grid(
                     ref_frame, cur_frame, w, h, gdx, gdy, emp_gain, bl_avg, inv_range, tile_size,
                 );
@@ -2244,13 +2263,15 @@ impl RawNightSession {
                             let motion_w = 1.0 / (1.0 + u2 * u2);
 
                             if is_short {
-                                // Only rescue genuinely clipped highlights (ref_v >= 0.90) without solarization!
-                                let hi_m = smoothstep(0.88, 0.98, ref_v);
-                                let cur_valid = 1.0 - smoothstep(0.92, 0.99, cur_raw_v);
-                                let hi_w = hi_m * cur_valid * 4.0;
-                                if hi_w > 0.01 {
-                                    r_row[x] += cur_v.max(ref_v).min(3.5) * hi_w;
-                                    w_row[x] += hi_w;
+                                // Monotonic HDR highlight rescue: preserves true chromatic ratios in [1.0 .. max_short_gain]
+                                // without dark-ring bulb-core solarization or clipped long-frame dilution!
+                                let hi_m = smoothstep(0.85, 0.96, ref_v);
+                                if hi_m > 0.01 {
+                                    let hi_w = hi_m * (0.35 + 0.65 * motion_w) * 4.5;
+                                    let keep = 1.0 - 0.82 * hi_m;
+                                    let rescued = cur_v.max(ref_v).min(6.5);
+                                    r_row[x] = r_row[x] * keep + rescued * hi_w;
+                                    w_row[x] = w_row[x] * keep + hi_w;
                                 }
                             } else if motion_w > 0.01 {
                                 r_row[x] += cur_v * motion_w;
@@ -2260,13 +2281,75 @@ impl RawNightSession {
                     });
             }
 
-            // Normalize merged Bayer plane
-            acc_raw
-                .par_iter_mut()
-                .zip(acc_w.par_iter())
-                .for_each(|(v, &wt)| {
-                    *v = (*v / wt.max(1e-5)).max(0.0);
-                });
+            // Normalize merged Bayer plane + apply 4-channel RGGB LensShadingMap (vignetting & radial color-shading fix)
+            if let Some((lsc, lsc_cols, lsc_rows)) = lsc_opt {
+                if lsc_cols >= 2 && lsc_rows >= 2 && lsc.len() >= lsc_cols * lsc_rows * 4 {
+                    let lx_scale = (lsc_cols - 1) as f32 / (w - 1).max(1) as f32;
+                    let ly_scale = (lsc_rows - 1) as f32 / (h - 1).max(1) as f32;
+                    acc_raw
+                        .par_chunks_mut(w)
+                        .zip(acc_w.par_chunks(w))
+                        .enumerate()
+                        .for_each(|(y, (r_row, w_row))| {
+                            let ly = (y as f32 * ly_scale).clamp(0.0, (lsc_rows - 1) as f32);
+                            let ly0 = (ly.floor() as usize).min(lsc_rows - 1);
+                            let ly1 = (ly0 + 1).min(lsc_rows - 1);
+                            let ty = ly - ly0 as f32;
+                            let even_row = (y & 1) == 0;
+
+                            for x in 0..w {
+                                let base_v = (r_row[x] / w_row[x].max(1e-5)).max(0.0);
+                                let lx = (x as f32 * lx_scale).clamp(0.0, (lsc_cols - 1) as f32);
+                                let lx0 = (lx.floor() as usize).min(lsc_cols - 1);
+                                let lx1 = (lx0 + 1).min(lsc_cols - 1);
+                                let tx = lx - lx0 as f32;
+
+                                let ch = cfa_channel(cfa_pattern, x, y);
+                                let rggb_ch = match ch {
+                                    0 => 0usize, // RED
+                                    3 => 3usize, // BLUE
+                                    _ => if even_row { 1usize } else { 2usize }, // GREEN_EVEN / GREEN_ODD
+                                };
+
+                                let sample_ch = |c_idx: usize| -> f32 {
+                                    let i00 = (ly0 * lsc_cols + lx0) * 4 + c_idx;
+                                    let i10 = (ly0 * lsc_cols + lx1) * 4 + c_idx;
+                                    let i01 = (ly1 * lsc_cols + lx0) * 4 + c_idx;
+                                    let i11 = (ly1 * lsc_cols + lx1) * 4 + c_idx;
+                                    lsc[i00] * (1.0 - tx) * (1.0 - ty)
+                                        + lsc[i10] * tx * (1.0 - ty)
+                                        + lsc[i01] * (1.0 - tx) * ty
+                                        + lsc[i11] * tx * ty
+                                };
+
+                                let g_ch = sample_ch(rggb_ch);
+                                // Near ADC saturation ceiling, blend differential color LSC to neutral green LSC
+                                let sat_t = smoothstep(0.88 * max_short_gain, 0.99 * max_short_gain, base_v);
+                                let eff_gain = if sat_t > 0.001 && (rggb_ch == 0 || rggb_ch == 3) {
+                                    let g_neutral = 0.5 * (sample_ch(1) + sample_ch(2));
+                                    g_ch * (1.0 - sat_t) + g_neutral * sat_t
+                                } else {
+                                    g_ch
+                                };
+                                r_row[x] = base_v * eff_gain;
+                            }
+                        });
+                } else {
+                    acc_raw
+                        .par_iter_mut()
+                        .zip(acc_w.par_iter())
+                        .for_each(|(v, &wt)| {
+                            *v = (*v / wt.max(1e-5)).max(0.0);
+                        });
+                }
+            } else {
+                acc_raw
+                    .par_iter_mut()
+                    .zip(acc_w.par_iter())
+                    .for_each(|(v, &wt)| {
+                        *v = (*v / wt.max(1e-5)).max(0.0);
+                    });
+            }
 
             // 4. Malvar-He-Cutler 5x5 Gradient-Corrected Edge-Directed Bayer Demosaic + WB + 3x3 CCM!
             let mut lin_rgb = vec![0.0f32; pixels * 3];
@@ -2320,13 +2403,19 @@ impl RawNightSession {
                         (c, c, c)
                     };
 
-                    // White balance with clipped-highlight protection (prevents magenta highlights!)
+                    // White balance with HDR-ceiling-aware multi-channel clip protection:
+                    // Preserves 100% of rescued -2.0 EV colorful highlights in [1.0 .. max_short_gain]
+                    // while preventing magenta cast when >=2 raw channels saturate the effective HDR ceiling!
                     let max_raw = r_v.max(g_v).max(b_v);
+                    let min_raw = r_v.min(g_v).min(b_v);
+                    let mid_raw = (r_v + g_v + b_v) - max_raw - min_raw;
                     r_v *= wb_r;
                     g_v *= wb_g;
                     b_v *= wb_b;
-                    if max_raw > 0.94 {
-                        let clip_t = smoothstep(0.94, 1.02, max_raw);
+                    let clip_lo = 0.92 * max_short_gain;
+                    let clip_hi = 1.02 * max_short_gain;
+                    if mid_raw > clip_lo {
+                        let clip_t = smoothstep(clip_lo, clip_hi, mid_raw);
                         let min_wb = r_v.min(g_v).min(b_v);
                         let lum_hi = max_raw.max(min_wb);
                         r_v = r_v * (1.0 - clip_t) + lum_hi * clip_t;

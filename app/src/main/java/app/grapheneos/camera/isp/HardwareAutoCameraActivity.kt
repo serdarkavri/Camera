@@ -1052,10 +1052,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         if (!isFront && (selectedZoom < 0.90f || selectedZoom > 1.45f)) {
             return baseSelector to ExtensionMode.NONE
         }
-        // Portre modunda Rust Anatomik Bokeh çalışsın; Fotoğraf/Gece/HDR'de ProVisual Extension kullan
+        // Portre modunda Rust Anatomik Bokeh; Arka 1x Gece modunda Faz 41 Physical ID 5 RAW10 HDR+ çalışsın!
         val candidates = when (photoSubMode) {
-            // FAZ 35: Gece modunda Samsung NPU ProVisual AI ISP (ExtensionMode.NIGHT -> AUTO) sinyalini bağla!
-            PhotoSubMode.NIGHT -> listOf(ExtensionMode.NIGHT, ExtensionMode.AUTO)
+            PhotoSubMode.NIGHT -> if (!isFront && RustComputationalBridge.isNativeReady) {
+                emptyList()
+            } else {
+                listOf(ExtensionMode.NIGHT)
+            }
             PhotoSubMode.HDR -> listOf(ExtensionMode.HDR, ExtensionMode.AUTO)
             PhotoSubMode.PHOTO -> listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
             PhotoSubMode.PORTRAIT -> if (isFront) listOf(ExtensionMode.AUTO) else emptyList()
@@ -1070,95 +1073,6 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             }
         }
         return baseSelector to ExtensionMode.NONE
-    }
-
-
-    /**
-     * Uyarlanabilir Zero-Copy Rust Önizleme Analizcisi:
-     * - Histogram / Zebra / Focus Peaking açıksa ~7 FPS (140ms) canlı analiz;
-     * - Araçlar kapalıysa yalnızca 2 FPS (450ms) düşük ışık/parlama takibi (sıfıra yakın pil yükü).
-     */
-    private fun buildLowLightAnalyzer(): ImageAnalysis {
-        val resSel = ResolutionSelector.Builder()
-            .setResolutionStrategy(
-                ResolutionStrategy(
-                    Size(320, 240),
-                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-                )
-            )
-            .build()
-
-        return ImageAnalysis.Builder()
-            .setResolutionSelector(resSel)
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .build().apply {
-                setAnalyzer(analysisExecutor) { image ->
-                    try {
-                        val now = System.currentTimeMillis()
-                        val proToolsOn = settings.hasActiveVisualProTools()
-                        val intervalMs = if (proToolsOn) 140L else 450L
-
-                        if (now - lastLumaAnalyzeMs >= intervalMs && !isCapturingPhoto) {
-                            lastLumaAnalyzeMs = now
-                            val planes = image.planes
-                            if (planes.size >= 3 && RustComputationalBridge.isNativeReady) {
-                                val yBuf = planes[0].buffer
-                                val uBuf = planes[1].buffer
-                                val vBuf = planes[2].buffer
-                                liveHistBuf.rewind()
-                                liveGridBuf.rewind()
-
-                                val packed = RustComputationalBridge.analyzePreviewFrame(
-                                    yBuf,
-                                    uBuf,
-                                    vBuf,
-                                    image.width,
-                                    image.height,
-                                    planes[0].rowStride,
-                                    planes[1].rowStride,
-                                    planes[1].pixelStride,
-                                    liveHistBuf,
-                                    liveGridBuf,
-                                    ViewfinderOverlayView.GRID_W,
-                                    ViewfinderOverlayView.GRID_H
-                                )
-
-                                val avg = (packed and 0xFFFF_FFFFL).toFloat() / 100f
-                                val spikeRatio = ((packed ushr 32) and 0xFFFF_FFFFL).toFloat() / 10000f
-
-                                liveSceneLuma = liveSceneLuma * 0.65f + avg * 0.35f
-                                liveBrightSpikeRatio = liveBrightSpikeRatio * 0.65f + spikeRatio * 0.35f
-                                val lowNow = liveSceneLuma < 56f
-                                val flareNow = lowNow && liveBrightSpikeRatio > 0.010f
-
-                                if (proToolsOn) {
-                                    liveHistBuf.rewind()
-                                    liveHistBuf.get(liveHistCopy)
-                                    liveGridBuf.rewind()
-                                    liveGridBuf.get(liveGridCopy)
-                                    val rotDeg = image.imageInfo.rotationDegrees
-                                    val front = (lensFacing == CameraSelector.LENS_FACING_FRONT)
-                                    viewfinderOverlay.updateAnalysis(liveHistCopy, liveGridCopy, rotDeg, front)
-                                }
-
-                                if (lowNow != isLowLightScene || flareNow != isHighFlareScene) {
-                                    isLowLightScene = lowNow
-                                    isHighFlareScene = flareNow
-                                    runOnUiThread {
-                                        updateLiveLowLightUi(lowNow, flareNow)
-                                        if (isVideoMode) {
-                                            applyLiveVideoLowLightTuning(lowNow, flareNow)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        image.close()
-                    }
-                }
-            }
     }
 
     private fun bindCurrentMode() {
@@ -1531,6 +1445,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             // Donanım kamera oturumu her yeniden açıldığında (arka plandan dönüş dahil)
             // seçili lensi (ör. 3x) kesin olarak uygula; çip ile gerçek lens ASLA ayrışmaz!
             camera?.let { boundCam ->
+                boundCam.cameraInfo.cameraState.removeObservers(this)
                 boundCam.cameraInfo.cameraState.observe(this) { state ->
                     if (state.type == CameraState.Type.OPEN && lensFacing == CameraSelector.LENS_FACING_BACK) {
                         val actualZ = boundCam.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f
@@ -1540,6 +1455,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         }
                     }
                 }
+                boundCam.cameraInfo.zoomState.removeObservers(this)
                 boundCam.cameraInfo.zoomState.observe(this) { zState ->
                     if (!isRestoringZoomOnResume && lensFacing == CameraSelector.LENS_FACING_BACK && zState != null) {
                         val expectedZ = resolveLogicalOpticalTarget(selectedZoom, boundCam)
@@ -1805,9 +1721,11 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
         when (photoSubMode) {
             PhotoSubMode.NIGHT -> {
-                // FAZ 35: Samsung AI ISP (ExtensionMode.NIGHT / AUTO) bağlıysa doğrudan donanım NPU
-                // Nightography motorunu çalıştır; ardından arka planda Rust Pro PSF dekonvolüsyon tamamlar!
-                if (activeExtensionMode == ExtensionMode.NIGHT || activeExtensionMode == ExtensionMode.AUTO) {
+                if (RustComputationalBridge.isNativeReady && !isFront && selectedZoom in 0.90f..1.45f) {
+                    // FAZ 41: Fiziksel ID 5 Sensörde 10-bit Bayer RAW_SENSOR HDR+ Gece Modu (Sıfır HAL YUV NR!)
+                    val rawFrames = if (liveSceneLuma < 42f) 10 else 8
+                    captureRaw10NightSight(frameCount = rawFrames)
+                } else if (activeExtensionMode == ExtensionMode.NIGHT) {
                     statusText.text = "Samsung AI ISP Nightography Çekiyor..."
                     if (isFront && useIllum) {
                         activateSelfieIllumination()
@@ -1815,10 +1733,6 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     } else {
                         captureDirectHardwarePhoto()
                     }
-                } else if (RustComputationalBridge.isNativeReady && !isFront && selectedZoom in 0.90f..1.45f) {
-                    // FAZ 41: Fiziksel ID 5 Sensörde 10-bit Bayer RAW_SENSOR HDR+ Gece Modu (Sıfır HAL YUV NR!)
-                    val rawFrames = if (liveSceneLuma < 42f) 10 else 8
-                    captureRaw10NightSight(frameCount = rawFrames)
                 } else if (RustComputationalBridge.isNativeReady) {
                     val nightFrames = if (liveSceneLuma < 42f) 10 else 8
                     captureTrueYuvBurstMfnr(

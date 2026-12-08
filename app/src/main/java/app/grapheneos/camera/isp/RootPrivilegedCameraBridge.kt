@@ -182,15 +182,25 @@ object RootPrivilegedCameraBridge {
         val dstApk = "$dstDir/GrapheneOSCameraDev.apk"
 
         val cmd = """
+            export PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:${'$'}PATH"
             if [ -f "$srcApk" ] && [ -d "$modDir" ]; then
                 mkdir -p "$dstDir"
-                SRC_SZ=$(stat -c %s "$srcApk" 2>/dev/null || wc -c < "$srcApk")
-                DST_SZ=$(stat -c %s "$dstApk" 2>/dev/null || echo 0)
-                if [ "${'$'}SRC_SZ" != "${'$'}DST_SZ" ]; then
+                NEED_SYNC=0
+                if [ ! -f "$dstApk" ]; then
+                    NEED_SYNC=1
+                elif command -v cmp >/dev/null 2>&1; then
+                    cmp -s "$srcApk" "$dstApk" || NEED_SYNC=1
+                else
+                    SRC_SZ=$(stat -c %s "$srcApk" 2>/dev/null || wc -c < "$srcApk")
+                    DST_SZ=$(stat -c %s "$dstApk" 2>/dev/null || echo 0)
+                    [ "${'$'}SRC_SZ" != "${'$'}DST_SZ" ] && NEED_SYNC=1
+                fi
+                if [ "${'$'}NEED_SYNC" = "1" ]; then
                     cp -f "$srcApk" "$dstApk"
                     chmod 0644 "$dstApk"
                     chown 0:0 "$dstApk" 2>/dev/null || true
-                    chcon -R u:object_r:system_file:s0 "$modDir/system" 2>/dev/null || true
+                    chcon -R u:object_r:system_file:s0 "$modDir/system/priv-app" 2>/dev/null || true
+                    chcon -R u:object_r:system_file:s0 "$modDir/system/etc" 2>/dev/null || true
                 fi
             fi
             pm grant "$pkg" android.permission.SYSTEM_CAMERA 2>/dev/null || true
@@ -208,6 +218,7 @@ object RootPrivilegedCameraBridge {
         if (safePkg.isEmpty()) return
 
         val cmd = """
+            export PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:${'$'}PATH"
             PROP_TOOL="setprop"
             if command -v resetprop >/dev/null 2>&1; then PROP_TOOL="resetprop"; fi
             for K in vendor.camera.aux.packagelist camera.aux.packagelist persist.vendor.camera.privapp.list; do

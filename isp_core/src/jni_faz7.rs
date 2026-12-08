@@ -892,6 +892,9 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ra
     c20: jfloat,
     c21: jfloat,
     c22: jfloat,
+    lsc_buf: JByteBuffer,
+    lsc_cols: jint,
+    lsc_rows: jint,
 ) -> jboolean {
     if handle == 0 {
         return JNI_FALSE;
@@ -906,6 +909,32 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ra
         Err(_) => return JNI_FALSE,
     };
     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+
+    let mut lsc_vec: Vec<f32> = Vec::new();
+    let cols_u = lsc_cols.max(0) as usize;
+    let rows_u = lsc_rows.max(0) as usize;
+    if cols_u >= 2 && rows_u >= 2 {
+        if let (Ok(lptr), Ok(lcap)) = (
+            env.get_direct_buffer_address(&lsc_buf),
+            env.get_direct_buffer_capacity(&lsc_buf),
+        ) {
+            let need_floats = cols_u * rows_u * 4;
+            if lcap >= need_floats * 4 {
+                let raw_bytes = unsafe { std::slice::from_raw_parts(lptr, need_floats * 4) };
+                lsc_vec.reserve_exact(need_floats);
+                for chunk in raw_bytes.chunks_exact(4) {
+                    let g = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    lsc_vec.push(if g.is_finite() { g.clamp(1.0, 4.5) } else { 1.0 });
+                }
+            }
+        }
+    }
+    let lsc_opt = if !lsc_vec.is_empty() {
+        Some((lsc_vec.as_slice(), cols_u, rows_u))
+    } else {
+        None
+    };
+
     if session.finalize_to_rgba(
         out_slice,
         cfa_pattern,
@@ -913,6 +942,7 @@ pub extern "system" fn Java_app_grapheneos_camera_isp_RustComputationalBridge_ra
         white_level,
         [wb_r, wb_g, wb_b],
         [c00, c01, c02, c10, c11, c12, c20, c21, c22],
+        lsc_opt,
     ) {
         JNI_TRUE
     } else {

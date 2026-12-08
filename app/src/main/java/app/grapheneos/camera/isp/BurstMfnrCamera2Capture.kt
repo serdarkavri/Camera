@@ -28,6 +28,7 @@ import android.util.Size
 import android.view.Surface
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -293,11 +294,14 @@ object BurstMfnrCamera2Capture {
 
             val totalTarget = frameCount.coerceIn(4, 12)
             val framesReceived = AtomicInteger(0)
+            val burstFailCount = AtomicInteger(0)
+            val shortCountRef = AtomicInteger(if (totalTarget >= 6) 2 else 1)
+            val tsEvMap = ConcurrentHashMap<Long, Float>()
             val burstDoneLatchRef = AtomicReference(CountDownLatch(1))
             val activeTargetRef = AtomicInteger(totalTarget)
             val manualBracketActive = AtomicBoolean(false)
 
-            val bReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 8)
+            val bReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 14)
             burstReaderRef.set(bReader)
             val burstSurface: Surface = bReader.surface
 
@@ -315,7 +319,9 @@ object BurstMfnrCamera2Capture {
                         vBuf.rewind()
                         val frameIdx = framesReceived.get()
                         val curTarget = activeTargetRef.get()
-                        val frameEvTag = if (manualBracketActive.get() && isNightMode && curTarget >= 6 && frameIdx >= curTarget - 2) {
+                        val frameEvTag = tsEvMap[img.timestamp] ?: if (
+                            manualBracketActive.get() && isNightMode && curTarget >= 6 && frameIdx >= curTarget - shortCountRef.get()
+                        ) {
                             -2.5f
                         } else {
                             0.0f
@@ -334,13 +340,20 @@ object BurstMfnrCamera2Capture {
                         if (ok) {
                             val done = framesReceived.incrementAndGet()
                             onProgress(done, curTarget)
-                            if (done >= curTarget) {
+                            if (done + burstFailCount.get() >= curTarget) {
+                                burstDoneLatchRef.get()?.countDown()
+                            }
+                        } else {
+                            if (framesReceived.get() + burstFailCount.incrementAndGet() >= curTarget) {
                                 burstDoneLatchRef.get()?.countDown()
                             }
                         }
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "12MP Still YUV kare okuma hatası", e)
+                    if (framesReceived.get() + burstFailCount.incrementAndGet() >= activeTargetRef.get()) {
+                        burstDoneLatchRef.get()?.countDown()
+                    }
                 } finally {
                     img.close()
                 }
@@ -592,18 +605,28 @@ object BurstMfnrCamera2Capture {
 
             val actualExpNsRef = AtomicLong(0L)
             val actualIsoRef = AtomicInteger(0)
-            val burstFailCount = AtomicInteger(0)
             val burstCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long
+                ) {
+                    tsEvMap[timestamp] = if (request.tag == "SHORT") -2.5f else 0.0f
+                }
+
                 override fun onCaptureCompleted(
                     s: CameraCaptureSession,
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
-                    if (actualExpNsRef.get() == 0L) {
-                        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) actualExpNsRef.compareAndSet(0L, it) }
-                    }
-                    if (actualIsoRef.get() == 0) {
-                        result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) actualIsoRef.compareAndSet(0, it) }
+                    if (request.tag != "SHORT") {
+                        if (actualExpNsRef.get() == 0L) {
+                            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) actualExpNsRef.compareAndSet(0L, it) }
+                        }
+                        if (actualIsoRef.get() == 0) {
+                            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) actualIsoRef.compareAndSet(0, it) }
+                        }
                     }
                 }
 
@@ -614,6 +637,24 @@ object BurstMfnrCamera2Capture {
                 ) {
                     val f = burstFailCount.incrementAndGet()
                     Log.w(TAG, "Burst kare hatası #$f: reason=${failure.reason}")
+                    if (framesReceived.get() + f >= activeTargetRef.get()) {
+                        burstDoneLatchRef.get()?.countDown()
+                    }
+                }
+
+                override fun onCaptureBufferLost(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    target: Surface,
+                    frameNumber: Long
+                ) {
+                    if (target == burstSurface) {
+                        val f = burstFailCount.incrementAndGet()
+                        Log.w(TAG, "Burst arabellek kaybı #$f (frame=$frameNumber)")
+                        if (framesReceived.get() + f >= activeTargetRef.get()) {
+                            burstDoneLatchRef.get()?.countDown()
+                        }
+                    }
                 }
             }
 
@@ -674,9 +715,10 @@ object BurstMfnrCamera2Capture {
                 val targetShortIso = targetLongIso
 
                 // FAZ 37: NR_MINIMAL/OFF + EDGE_OFF + Gerçek PDAF Kilidi (CONTROL_AF_MODE_OFF / LENS_FOCUS_DISTANCE KALDIRILDI!)
-                fun buildNightBracketReq(expNs: Long, isoVal: Int): CaptureRequest {
+                fun buildNightBracketReq(expNs: Long, isoVal: Int, reqTag: String): CaptureRequest {
                     return device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(burstSurface)
+                        setTag(reqTag)
                         set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                         set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
@@ -706,9 +748,10 @@ object BurstMfnrCamera2Capture {
                     }.build()
                 }
 
-                val longReq = buildNightBracketReq(targetLongExp, targetLongIso)
-                val shortReq = buildNightBracketReq(targetShortExp, targetShortIso)
+                val longReq = buildNightBracketReq(targetLongExp, targetLongIso, "LONG")
+                val shortReq = buildNightBracketReq(targetShortExp, targetShortIso, "SHORT")
                 val shortCount = if (totalTarget >= 6) 2 else 1
+                shortCountRef.set(shortCount)
                 val longCount = (totalTarget - shortCount).coerceAtLeast(2)
                 Log.i(TAG, "Night Sight Bracket: ${longCount}x (${targetLongExp / 1_000_000L}ms ISO $targetLongIso, NR:$nrTag EDGE:$edgeTag, base=${baseExp / 1_000_000L}ms ISO $baseIso) + ${shortCount}x (${targetShortExp / 1_000_000L}ms ISO $targetShortIso)")
                 val manualList = List(longCount) { longReq } + List(shortCount) { shortReq }
@@ -724,6 +767,7 @@ object BurstMfnrCamera2Capture {
                 if (framesReceived.get() < 2) {
                     Log.w(TAG, "Manuel burst ${framesReceived.get()} kare döndürdü, Auto-AE +2.0 EV burst başlatılıyor")
                     manualBracketActive.set(false)
+                    burstFailCount.set(0)
                     val remaining = 6
                     activeTargetRef.set(framesReceived.get() + remaining)
                     burstDoneLatchRef.set(CountDownLatch(1))

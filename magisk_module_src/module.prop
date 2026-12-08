@@ -1,0 +1,6 @@
+id=s25u_rustisp_cambridge
+name=S25 Ultra Rust ISP ProVisual & CamX Bridge
+version=v29.0
+versionCode=290
+author=Serdar Kavri (GrapheneOS Camera Rust ISP)
+description=Systemless KernelSU/Magisk/APatch module granting SYSTEM_CAMERA priv-app privilege to app.grapheneos.camera.dev, Aux camera whitelist, 50MP/200MP MAX_RESOLUTION exposure, and Qualcomm Spectra MCTF 3DNR sessionParameters on Galaxy S25 Ultra.

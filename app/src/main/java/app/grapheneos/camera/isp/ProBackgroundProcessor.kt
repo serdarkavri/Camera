@@ -14,7 +14,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
@@ -99,7 +101,6 @@ object ProBackgroundProcessor {
         val useAi = settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()
         val apiKey = if (useAi) settings.getGeminiApiKey() else ""
         val modelId = settings.geminiModel
-        val modelId = settings.geminiModel
         val jpegQ = settings.jpegQuality.coerceIn(95, 99)
 
         pendingCount.incrementAndGet()
@@ -136,15 +137,22 @@ object ProBackgroundProcessor {
                 }
                 bmp = BitmapFactory.decodeByteArray(origBytes, 0, origBytes.size, opts) ?: return@execute
 
-                // EXIF yönlendirmesini piksele uygula
+                // EXIF yönlendirmesini (döndürme + yatay/dikey aynalama) piksele uygula
                 val rotDeg = when (orientation) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270f
                     else -> 0f
                 }
-                if (rotDeg != 0f) {
-                    val m = Matrix().apply { postRotate(rotDeg) }
+                val flipH = (orientation == ExifInterface.ORIENTATION_FLIP_HORIZONTAL ||
+                    orientation == ExifInterface.ORIENTATION_FLIP_VERTICAL ||
+                    orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                    orientation == ExifInterface.ORIENTATION_TRANSVERSE)
+                if (rotDeg != 0f || flipH) {
+                    val m = Matrix().apply {
+                        if (flipH) postScale(-1f, 1f, bmp.width / 2f, bmp.height / 2f)
+                        if (rotDeg != 0f) postRotate(rotDeg)
+                    }
                     val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
                     if (rotated != bmp) bmp.recycle()
                     bmp = rotated
@@ -199,7 +207,13 @@ object ProBackgroundProcessor {
                 bmp.compress(Bitmap.CompressFormat.JPEG, jpegQ, baos)
                 bmp.recycle()
                 bmp = null
-                val outBytes = baos.toByteArray()
+                val outBytes = preserveExifMetadata(
+                    appCtx = appCtx,
+                    origJpeg = origBytes,
+                    newJpeg = baos.toByteArray(),
+                    stripPrivacy = settings.stripExifPrivacy,
+                    proNote = if (actuallyUsedAi) "GeminiAI:${d.note}" else "RustPro:${d.note}"
+                )
 
                 // Atomik güncelleme: aynı MediaStore kaydını güncelle (galeride çift kopya birikmez!)
                 var overwritten = false
@@ -266,7 +280,6 @@ object ProBackgroundProcessor {
         val appCtx = context.applicationContext
         val useAi = settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()
         val apiKey = if (useAi) settings.getGeminiApiKey() else ""
-        val modelId = settings.geminiModel
         val modelId = settings.geminiModel
 
         pendingCount.incrementAndGet()
@@ -365,6 +378,74 @@ object ProBackgroundProcessor {
                 pendingCount.decrementAndGet().coerceAtLeast(0)
                 clearNotificationIfIdle(appCtx)
             }
+        }
+    }
+
+    private fun preserveExifMetadata(
+        appCtx: Context,
+        origJpeg: ByteArray,
+        newJpeg: ByteArray,
+        stripPrivacy: Boolean,
+        proNote: String
+    ): ByteArray {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return newJpeg
+        val tmpFile = File(appCtx.cacheDir, "pro_bg_exif_${System.nanoTime()}.jpg")
+        return try {
+            val srcExif = ExifInterface(ByteArrayInputStream(origJpeg))
+            tmpFile.writeBytes(newJpeg)
+            val dstExif = ExifInterface(tmpFile.absolutePath)
+            @Suppress("DEPRECATION")
+            val tagsToCopy = mutableListOf(
+                ExifInterface.TAG_MAKE,
+                ExifInterface.TAG_MODEL,
+                ExifInterface.TAG_DATETIME,
+                ExifInterface.TAG_DATETIME_ORIGINAL,
+                ExifInterface.TAG_DATETIME_DIGITIZED,
+                ExifInterface.TAG_SUBSEC_TIME,
+                ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+                ExifInterface.TAG_EXPOSURE_TIME,
+                ExifInterface.TAG_F_NUMBER,
+                ExifInterface.TAG_APERTURE_VALUE,
+                ExifInterface.TAG_SHUTTER_SPEED_VALUE,
+                ExifInterface.TAG_ISO_SPEED_RATINGS,
+                ExifInterface.TAG_FOCAL_LENGTH,
+                ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+                ExifInterface.TAG_WHITE_BALANCE,
+                ExifInterface.TAG_FLASH,
+                ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+                ExifInterface.TAG_METERING_MODE,
+                ExifInterface.TAG_COLOR_SPACE
+            )
+            if (!stripPrivacy) {
+                tagsToCopy.addAll(
+                    listOf(
+                        ExifInterface.TAG_GPS_LATITUDE,
+                        ExifInterface.TAG_GPS_LATITUDE_REF,
+                        ExifInterface.TAG_GPS_LONGITUDE,
+                        ExifInterface.TAG_GPS_LONGITUDE_REF,
+                        ExifInterface.TAG_GPS_ALTITUDE,
+                        ExifInterface.TAG_GPS_ALTITUDE_REF,
+                        ExifInterface.TAG_GPS_TIMESTAMP,
+                        ExifInterface.TAG_GPS_DATESTAMP
+                    )
+                )
+            }
+            for (tag in tagsToCopy) {
+                srcExif.getAttribute(tag)?.let { valStr ->
+                    if (valStr.isNotEmpty()) dstExif.setAttribute(tag, valStr)
+                }
+            }
+            val prevDesc = srcExif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION)
+            val mergedDesc = if (!prevDesc.isNullOrBlank()) "$prevDesc | $proNote" else proNote
+            dstExif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, mergedDesc)
+            dstExif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+            dstExif.saveAttributes()
+            tmpFile.readBytes()
+        } catch (e: Exception) {
+            Log.w(TAG, "Arka plan EXIF koruma atlandı", e)
+            newJpeg
+        } finally {
+            try { tmpFile.delete() } catch (_: Exception) {}
         }
     }
 }

@@ -15,6 +15,7 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.LensShadingMap
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
@@ -31,7 +32,9 @@ import android.view.Surface
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -95,11 +98,35 @@ object RawNightCamera2Capture {
         return out
     }
 
-    private fun computeSensorToLinearSrgbCcm(chars: CameraCharacteristics): FloatArray {
-        // 1) Prefer ForwardMatrix1 (maps WB'd CameraRGB -> XYZ_D50 directly!)
+    private fun isWarmIlluminant(illum: Int?): Boolean {
+        return illum == CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A ||
+            illum == CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_TUNGSTEN ||
+            illum == CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_ISO_STUDIO_TUNGSTEN
+    }
+
+    private fun computeSensorToLinearSrgbCcm(chars: CameraCharacteristics, wbR: Float = 2.0f, wbB: Float = 1.6f): FloatArray {
+        // 1) Dual-illuminant ForwardMatrix1 + ForwardMatrix2 interpolation based on scene WB (StdA 2856K <-> D65 6500K)
         val fm1 = extractMatrix(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))
+        val fm2 = extractMatrix(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2))
+        if (fm1 != null && fm2 != null) {
+            val il1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)
+            val il2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt()
+            val (fmWarm, fmCool) = when {
+                isWarmIlluminant(il1) && !isWarmIlluminant(il2) -> fm1 to fm2
+                isWarmIlluminant(il2) && !isWarmIlluminant(il1) -> fm2 to fm1
+                else -> fm1 to fm2
+            }
+            // Under warm 2856K light wbR/wbB ~ 0.70..0.90; under 5500-6500K daylight wbR/wbB ~ 1.35..1.65
+            val rbRatio = wbR / wbB.coerceAtLeast(0.1f)
+            val tCool = ((rbRatio - 0.82f) / 0.72f).coerceIn(0.0f, 1.0f)
+            val blended = FloatArray(9) { idx -> fmWarm[idx] * (1.0f - tCool) + fmCool[idx] * tCool }
+            return mul3x3(XYZ_D50_TO_SRGB, blended)
+        }
         if (fm1 != null) {
             return mul3x3(XYZ_D50_TO_SRGB, fm1)
+        }
+        if (fm2 != null) {
+            return mul3x3(XYZ_D50_TO_SRGB, fm2)
         }
         // 2) Fallback: ColorTransform1 (XYZ_D50 -> CameraRGB) inverted
         val ct1 = extractMatrix(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))
@@ -137,20 +164,27 @@ object RawNightCamera2Capture {
         }
 
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val idList = cm.cameraIdList.toList()
-        // Prioritize Physical Camera ID 5 (S25 Ultra 23mm Main with unlocked 255ms manual AE + RAW10!)
-        val candidateIds = buildList {
-            if (idList.contains(preferredCameraId)) add(preferredCameraId)
-            for (id in idList) {
-                if (id != preferredCameraId) add(id)
+        val discoveredIds = LinkedHashSet<String>()
+        for (id in cm.cameraIdList) {
+            discoveredIds.add(id)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    discoveredIds.addAll(cm.getCameraCharacteristics(id).physicalCameraIds)
+                } catch (_: Exception) {}
             }
         }
 
-        var chosenCamId: String? = null
-        var chosenChars: CameraCharacteristics? = null
-        var chosenRawSize: Size? = null
+        // Prioritize Physical Camera ID 5 (S25 Ultra 23mm Main with unlocked 255ms manual AE + RAW10!),
+        // then physical ~23mm main sensors, then logical ~23mm RAW sensors (never 13mm UW or Tele by accident).
+        data class RawCandidate(
+            val id: String,
+            val chars: CameraCharacteristics,
+            val rawSize: Size,
+            val score: Double
+        )
+        val validCandidates = mutableListOf<RawCandidate>()
 
-        for (id in candidateIds) {
+        for (id in discoveredIds) {
             val chars = try {
                 cm.getCameraCharacteristics(id)
             } catch (_: Exception) {
@@ -167,15 +201,21 @@ object RawNightCamera2Capture {
                 ?: rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 ?: continue
 
-            chosenCamId = id
-            chosenChars = chars
-            chosenRawSize = bestRaw
-            break
+            val isLogical = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+            val fl = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+            val physSz = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val eqMm = if (fl > 0f && physSz != null && physSz.width > 0f) fl * (36f / physSz.width) else 24f
+            val score = when {
+                id == preferredCameraId -> 10_000.0
+                else -> 1_000.0 - abs(eqMm - 23.5f) * 20.0 + (if (!isLogical) 150.0 else 0.0)
+            }
+            validCandidates.add(RawCandidate(id, chars, bestRaw, score))
         }
 
-        val camId = chosenCamId ?: return Result.failure(IllegalStateException("RAW_SENSOR arka kamera bulunamadı"))
-        val chars = chosenChars ?: return Result.failure(IllegalStateException("Kamera karakteristiği okunamadı"))
-        val rawSize = chosenRawSize ?: return Result.failure(IllegalStateException("RAW_SENSOR boyutu bulunamadı"))
+        val bestCandidate = validCandidates.maxByOrNull { it.score }
+        val camId = bestCandidate?.id ?: return Result.failure(IllegalStateException("RAW_SENSOR arka kamera bulunamadı"))
+        val chars = bestCandidate.chars
+        val rawSize = bestCandidate.rawSize
 
         val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val cfaPattern = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
@@ -184,7 +224,6 @@ object RawNightCamera2Capture {
         val staticBl = FloatArray(4) { i ->
             staticBlPattern?.getOffsetForIndex(i % 2, i / 2)?.toFloat() ?: 64f
         }
-        val ccm = computeSensorToLinearSrgbCcm(chars)
         val focalLengthMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
 
         val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
@@ -282,10 +321,13 @@ object RawNightCamera2Capture {
 
             val totalTarget = frameCount.coerceIn(4, 10)
             val framesReceived = AtomicInteger(0)
+            val burstFailCount = AtomicInteger(0)
+            val shortCountRef = AtomicInteger(if (totalTarget >= 6) 2 else 1)
+            val tsEvMap = ConcurrentHashMap<Long, Float>()
             val burstDoneLatch = CountDownLatch(1)
             val manualBracketActive = AtomicBoolean(false)
 
-            val rReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 6)
+            val rReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 12)
             rawReaderRef.set(rReader)
             val rawSurface: Surface = rReader.surface
 
@@ -298,7 +340,9 @@ object RawNightCamera2Capture {
                         val buf = plane.buffer
                         buf.rewind()
                         val idx = framesReceived.get()
-                        val evTag = if (manualBracketActive.get() && totalTarget >= 6 && idx >= totalTarget - 2) {
+                        val evTag = tsEvMap[img.timestamp] ?: if (
+                            manualBracketActive.get() && totalTarget >= 6 && idx >= totalTarget - shortCountRef.get()
+                        ) {
                             -2.0f
                         } else {
                             0.0f
@@ -307,13 +351,20 @@ object RawNightCamera2Capture {
                         if (ok) {
                             val done = framesReceived.incrementAndGet()
                             onProgress(done, totalTarget)
-                            if (done >= totalTarget) {
+                            if (done + burstFailCount.get() >= totalTarget) {
+                                burstDoneLatch.countDown()
+                            }
+                        } else {
+                            if (framesReceived.get() + burstFailCount.incrementAndGet() >= totalTarget) {
                                 burstDoneLatch.countDown()
                             }
                         }
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "RAW10 kare okuma hatası", e)
+                    if (framesReceived.get() + burstFailCount.incrementAndGet() >= totalTarget) {
+                        burstDoneLatch.countDown()
+                    }
                 } finally {
                     img.close()
                 }
@@ -383,15 +434,18 @@ object RawNightCamera2Capture {
 
             fun applyWarmup3A(req: CaptureRequest.Builder) {
                 req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                if (supportsAf) {
+                    req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    afRegionArray?.let { req.set(CaptureRequest.CONTROL_AF_REGIONS, it) }
+                }
                 req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                 req.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
-                afRegionArray?.let { req.set(CaptureRequest.CONTROL_AF_REGIONS, it) }
                 bestFpsRange?.let { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                 if (supportsOis) {
                     req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 }
+                req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
             }
 
             // 1) Preview Warmup: Lock PDAF + measure real exposure, ISO, neutral point WB!
@@ -408,6 +462,7 @@ object RawNightCamera2Capture {
             val wbGainsRef = AtomicReference(floatArrayOf(2.0f, 1.0f, 1.6f))
             val dynBlRef = AtomicReference(staticBl.copyOf())
             val dynWhiteRef = AtomicReference(staticWhiteLevel)
+            val lscRef = AtomicReference<Triple<Int, Int, FloatArray>?>(null)
 
             fun updateColorMetaFromResult(result: TotalCaptureResult) {
                 // Exact DNG Neutral Color Point -> Sensor AWB gains (1/R_n, 1/G_n, 1/B_n)
@@ -433,6 +488,15 @@ object RawNightCamera2Capture {
                     }
                     result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)?.let { dwl ->
                         if (dwl > 255) dynWhiteRef.set(dwl.toFloat())
+                    }
+                }
+                result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { lsc: LensShadingMap ->
+                    val cols = lsc.columnCount
+                    val rows = lsc.rowCount
+                    if (cols >= 2 && rows >= 2 && lsc.gainFactorCount == cols * rows * 4) {
+                        val arr = FloatArray(lsc.gainFactorCount)
+                        lsc.copyGainFactors(arr, 0)
+                        lscRef.set(Triple(cols, rows, arr))
                     }
                 }
             }
@@ -493,22 +557,52 @@ object RawNightCamera2Capture {
             val actualExpNsRef = AtomicLong(0L)
             val actualIsoRef = AtomicInteger(0)
             val burstCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long
+                ) {
+                    tsEvMap[timestamp] = if (request.tag == "SHORT") -2.0f else 0.0f
+                }
+
                 override fun onCaptureCompleted(
                     s: CameraCaptureSession,
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
-                    if (actualExpNsRef.get() == 0L) {
-                        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) actualExpNsRef.compareAndSet(0L, it) }
-                    }
-                    if (actualIsoRef.get() == 0) {
-                        result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) actualIsoRef.compareAndSet(0, it) }
+                    if (request.tag != "SHORT") {
+                        if (actualExpNsRef.get() == 0L) {
+                            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) actualExpNsRef.compareAndSet(0L, it) }
+                        }
+                        if (actualIsoRef.get() == 0) {
+                            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) actualIsoRef.compareAndSet(0, it) }
+                        }
                     }
                     updateColorMetaFromResult(result)
                 }
 
                 override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                    Log.w(TAG, "RAW10 kare hatası: reason=${failure.reason}")
+                    val f = burstFailCount.incrementAndGet()
+                    Log.w(TAG, "RAW10 kare hatası #$f: reason=${failure.reason}")
+                    if (framesReceived.get() + f >= totalTarget) {
+                        burstDoneLatch.countDown()
+                    }
+                }
+
+                override fun onCaptureBufferLost(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    target: Surface,
+                    frameNumber: Long
+                ) {
+                    if (target == rawSurface) {
+                        val f = burstFailCount.incrementAndGet()
+                        Log.w(TAG, "RAW10 arabellek kaybı #$f (frame=$frameNumber)")
+                        if (framesReceived.get() + f >= totalTarget) {
+                            burstDoneLatch.countDown()
+                        }
+                    }
                 }
             }
 
@@ -545,21 +639,24 @@ object RawNightCamera2Capture {
                     else -> baseIso
                 }.coerceIn(iLo, isoCap)
 
-                val targetShortExp = (targetLongExp * 0.25).toLong().coerceIn(2_000_000L, 16_000_000L).coerceIn(eLo, eHi)
+                val targetShortExp = (targetLongExp * 0.25).toLong().coerceIn(2_000_000L, 32_000_000L).coerceIn(eLo, eHi)
                 val targetShortIso = targetLongIso
 
-                fun buildRawReq(expNs: Long, isoVal: Int): CaptureRequest {
+                fun buildRawReq(expNs: Long, isoVal: Int, reqTag: String): CaptureRequest {
                     return device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(rawSurface)
+                        setTag(reqTag)
                         set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                         set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                         set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
                         set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-                        afRegionArray?.let { set(CaptureRequest.CONTROL_AF_REGIONS, it) }
+                        if (supportsAf) {
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                            afRegionArray?.let { set(CaptureRequest.CONTROL_AF_REGIONS, it) }
+                        }
                         if (supportsOis) {
                             set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                         }
@@ -568,9 +665,10 @@ object RawNightCamera2Capture {
                     }.build()
                 }
 
-                val longReq = buildRawReq(targetLongExp, targetLongIso)
-                val shortReq = buildRawReq(targetShortExp, targetShortIso)
+                val longReq = buildRawReq(targetLongExp, targetLongIso, "LONG")
+                val shortReq = buildRawReq(targetShortExp, targetShortIso, "SHORT")
                 val shortCount = if (totalTarget >= 6) 2 else 1
+                shortCountRef.set(shortCount)
                 val longCount = (totalTarget - shortCount).coerceAtLeast(2)
                 Log.i(TAG, "RAW10 Night Bracket (ID $camId): ${longCount}x (${targetLongExp / 1_000_000L}ms ISO $targetLongIso, base=${baseExp / 1_000_000L}ms ISO $baseIso) + ${shortCount}x (${targetShortExp / 1_000_000L}ms ISO $targetShortIso)")
                 val reqList = List(longCount) { longReq } + List(shortCount) { shortReq }
@@ -612,6 +710,17 @@ object RawNightCamera2Capture {
             val bl = dynBlRef.get()
             val wl = dynWhiteRef.get()
             val wb = wbGainsRef.get()
+            val ccm = computeSensorToLinearSrgbCcm(chars, wb[0], wb[2])
+            val lscData = lscRef.get()
+            val (lscCols, lscRows, lscBuf) = if (lscData != null) {
+                val arr = lscData.third
+                val bb = ByteBuffer.allocateDirect(arr.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+                bb.asFloatBuffer().put(arr)
+                bb.rewind()
+                Triple(lscData.first, lscData.second, bb)
+            } else {
+                Triple(0, 0, ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN))
+            }
 
             val mergedOk = RustComputationalBridge.rawNightFinalizeToRgbaAndFree(
                 mergeHandle,
@@ -622,7 +731,10 @@ object RawNightCamera2Capture {
                 wb[0], wb[1], wb[2],
                 ccm[0], ccm[1], ccm[2],
                 ccm[3], ccm[4], ccm[5],
-                ccm[6], ccm[7], ccm[8]
+                ccm[6], ccm[7], ccm[8],
+                lscBuf,
+                lscCols,
+                lscRows
             )
             if (!mergedOk) {
                 return Result.failure(IllegalStateException("Rust RAW10 HDR+ füzyon hatası"))

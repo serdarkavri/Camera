@@ -12,13 +12,14 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
-
-    <!--
-      androidx.media3:media3-common declares this for ExoPlayer's network playback. We only pull
-      media3 in transitively through camera-video, which uses media3-muxer to write MP4s locally,
-      so nothing we ship reads it and the app has no INTERNET permission to pair it with.
-    -->
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove"/>
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission
+        android:name="android.permission.SYSTEM_CAMERA"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.CAMERA_OPEN_CLOSE_LISTENER"
+        tools:ignore="ProtectedPermissions" />
 
     <queries>
         <intent>
@@ -27,8 +28,6 @@
         </intent>
     </queries>
 
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application
         android:largeHeap="true"
         android:name=".App"
