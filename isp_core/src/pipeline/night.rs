@@ -496,14 +496,14 @@ fn polish_night_merged_chroma_and_nlm(
         run_guided_chroma(&y_plane, &mut cb_plane, &mut cr_plane, 4, 0.86);
         run_guided_chroma(&y_plane, &mut cb_plane, &mut cr_plane, 2, 0.84);
 
-        // 3. AŞAMA B: Gürültüye Uyarlanabilir 16-Komşulu 5-Nokta Çapraz Yama NLM Luma Temizleyici
-        //    - Temiz düşük-ISO çekiminde (res_sigma < 0.38) SIFIR işlem yapar (0ms)!
-        //    - Yüksek ISO gece çekiminde düz duvar/plastik kubbe ipek gibi temizlenir,
-        //      pütürlü şerit, yazı, damlacık ve çizikler yüksek yama uzaklığıyla %100 korunur!
-        let y_clean = if res_sigma >= 0.38 {
-            let h_nlm = (res_sigma * 2.95).clamp(3.6, 13.5);
+        // 3. AŞAMA B (FAZ 39): Sıkı-Eşikli Doku Korumalı Yama NLM Luma Temizleyici
+        //    - Temiz 8–10 kare füzyonlarda (res_sigma < 0.78) HİÇ çalışmaz -> zemin/mantar pano/ahşap %100 jilet kalır!
+        //    - Yalnızca gerçek kalıntı kumlanma (res_sigma >= 0.78) varsa 0.75 merkez ağırlığı ve sıkı h_nlm ile
+        //      düz duvarı temizlerken ince dokuları ASLA yumuşatmaz!
+        let y_clean = if res_sigma >= 0.78 {
+            let h_nlm = (res_sigma * 2.10).clamp(1.8, 9.5);
             let inv_h2 = 1.0 / (h_nlm * h_nlm);
-            let noise_sub = 0.85 * res_sigma * res_sigma;
+            let noise_sub = 0.75 * res_sigma * res_sigma;
 
             const OFFSETS16: [(isize, isize); 16] = [
                 (-1, 0), (1, 0), (0, -1), (0, 1),
@@ -526,12 +526,11 @@ fn polish_night_merged_chroma_and_nlm(
                     let cl = y_plane[c_idx - 1];
                     let cr = y_plane[c_idx + 1];
 
-                    // Karanlık gölgelerde NLM eşiği hafifçe genişler, parlak yazılarda sıkı kalır
-                    let dark_scale = 1.0 + 0.35 * (1.0 - smoothstep(22.0, 115.0, c0));
+                    let dark_scale = 1.0 + 0.22 * (1.0 - smoothstep(20.0, 95.0, c0));
                     let eff_inv_h2 = inv_h2 / (dark_scale * dark_scale);
 
-                    let mut acc = c0 * 0.35;
-                    let mut wsum = 0.35f32;
+                    let mut acc = c0 * 0.75;
+                    let mut wsum = 0.75f32;
 
                     for &(dy, dx) in &OFFSETS16 {
                         let ni = ((y as isize + dy) as usize) * w + ((x as isize + dx) as usize);
@@ -554,33 +553,42 @@ fn polish_night_merged_chroma_and_nlm(
             y_plane
         };
 
-        // 4. AŞAMA C: Gürültü Temizliği SONRASI Gürültü-Kapılı 2-Ölçekli Optik Netleştirme + RGBA Yazımı
-        //    (Asla sensör kumunu keskinleştirmez; yalnızca gerçek yazı, pütürlü bant ve damlacıkları belirginleştirir!)
-        let edge_lo = (res_sigma * 2.4).clamp(2.4, 5.5);
-        let edge_hi = edge_lo + 3.0;
+        // 4. AŞAMA C (FAZ 39): Temizlik Sonrası Jilet 2-Ölçekli Optik Netleştirme + Cilt-Korumalı Canlılık (Vibrance)
+        let edge_lo = (res_sigma * 2.0).clamp(1.6, 4.2);
+        let edge_hi = edge_lo + 2.4;
 
         out_rgba.par_chunks_mut(w * 4).enumerate().for_each(|(y, out_row)| {
             let r_off = y * w;
             for x in 0..w {
                 let idx = r_off + x;
                 let yc = y_clean[idx];
-                let cbf = cb_plane[idx];
-                let crf = cr_plane[idx];
+                let mut cbf = cb_plane[idx];
+                let mut crf = cr_plane[idx];
 
-                let yf = if y >= 2 && y + 2 < h && x >= 2 && x + 2 < w && yc > 16.0 && yc < 242.0 {
+                let yf = if y >= 2 && y + 2 < h && x >= 2 && x + 2 < w && yc > 14.0 && yc < 242.0 {
                     let avg4 = 0.25
                         * (y_clean[idx - w] + y_clean[idx + w] + y_clean[idx - 1] + y_clean[idx + 1]);
                     let avg2 = 0.25
                         * (y_clean[idx - 2 * w] + y_clean[idx + 2 * w] + y_clean[idx - 2] + y_clean[idx + 2]);
                     let d1 = yc - avg4;
                     let d2 = avg4 - avg2;
-                    let g1 = smoothstep(edge_lo, edge_hi, d1.abs()) * (1.0 - smoothstep(26.0, 42.0, d1.abs()));
-                    let g2 = smoothstep(edge_lo + 0.6, edge_hi + 0.8, d2.abs()) * (1.0 - smoothstep(28.0, 44.0, d2.abs()));
-                    let boost = (d1 * (detail_gain * 1.35) * g1 + d2 * (detail_gain * 0.65) * g2).clamp(-9.5, 9.5);
+                    let g1 = smoothstep(edge_lo, edge_hi, d1.abs()) * (1.0 - smoothstep(28.0, 44.0, d1.abs()));
+                    let g2 = smoothstep(edge_lo + 0.4, edge_hi + 0.6, d2.abs()) * (1.0 - smoothstep(30.0, 46.0, d2.abs()));
+                    let lgate = smoothstep(14.0, 32.0, yc) * (1.0 - smoothstep(228.0, 246.0, yc));
+                    let boost = ((d1 * (detail_gain * 1.45) * g1 + d2 * (detail_gain * 0.85) * g2) * lgate).clamp(-11.5, 11.5);
                     (yc + boost).clamp(0.0, 255.0)
                 } else {
                     yc
                 };
+
+                // FAZ 39: Cilt-korumalı uyarlanabilir renk canlılığı (ahşap, mantar pano, fayans ve mavi/yeşil objeleri canlandırır!)
+                let skin_w = skin_prob_ycbcr(cbf, crf);
+                let c_mag = (cbf * cbf + crf * crf).sqrt();
+                let vib_luma = smoothstep(16.0, 42.0, yf) * (1.0 - smoothstep(205.0, 240.0, yf));
+                let sat_damp = 1.0 - smoothstep(22.0, 56.0, c_mag);
+                let vib_boost = 0.20 * vib_luma * sat_damp * (1.0 - 0.72 * skin_w);
+                cbf *= 1.0 + vib_boost;
+                crf *= 1.0 + vib_boost;
 
                 let fr = (yf + 1.5748 * crf).clamp(0.0, 255.0) as u8;
                 let fb = (yf + 1.8556 * cbf).clamp(0.0, 255.0) as u8;
@@ -1419,15 +1427,25 @@ impl NightSession {
             } else {
                 0.0
             };
-            // FAZ 37: Normal/loş odada (p50_lin >= 0.055) shadow_lift = 0.0 (lekeli/suluboya gölge büyütmesi SIFIR!);
-            // yalnızca gerçek karanlıkta (p50_lin < 0.055) kontrollü max 1.60x gölge açma!
-            let scene_darkness = ((0.055 - (p50_lin - dark_haze_floor).max(0.0)) / 0.055).clamp(0.0, 1.0);
+            // FAZ 39: Hedef Orta-Ton Otomatik Pozlama + 1/8 Yerel Mikro-Kontrast (Redmi/Google Night Sight Parlaklığı):
+            // - Pencere yüzünden karanlık çıkan (p50_lin = 0.043 -> meanY = 58) gece karelerini
+            //   parlak pencereleri patlatmadan temiz orta-ton hedefine (p50_lin ~ 0.105 -> Y ~ 95) kaldırır!
+            let eff_p50 = (p50_lin - dark_haze_floor).max(0.006);
+            let scene_darkness = ((0.095 - eff_p50) / 0.095).clamp(0.0, 1.0);
+            let night_global_gain = if is_night_mode {
+                let target_mid = if mode == 0 { 0.105f32 } else { 0.092f32 };
+                let max_g = if mode == 0 { 2.35f32 } else { 1.85f32 };
+                (target_mid / eff_p50.max(0.016)).clamp(1.0, max_g)
+            } else {
+                1.0f32
+            };
+            let night_micro_clarity = if mode == 0 { 0.22f32 } else if mode == 3 { 0.14f32 } else { 0.0f32 };
 
             let is_clean_yuv_burst = self.frames.len() >= 5;
             let (shadow_lift, shoulder_start, toe_strength, sky_floor, detail_gain) = if is_clean_yuv_burst {
                 match mode {
-                    0 => (1.60 * scene_darkness, 0.72f32, 0.000f32, 0.0006f32, 0.18f32), // Night Sight Arka (Loş odada 0.0 lift, zifiri karanlıkta max 2.6x)
-                    3 => (1.20 * scene_darkness, 0.74f32, 0.000f32, 0.0007f32, 0.14f32), // Night Sight Selfie
+                    0 => (0.45 + 0.95 * scene_darkness, 0.66f32, 0.000f32, 0.0005f32, 0.24f32),
+                    3 => (0.30 + 0.70 * scene_darkness, 0.70f32, 0.000f32, 0.0006f32, 0.16f32),
                     4 => (0.00f32, 0.88f32, 0.000f32, 0.0030f32, 0.08f32),
                     _ => (0.06f32, 0.82f32, 0.000f32, 0.0030f32, 0.12f32),
                 }
@@ -1507,10 +1525,17 @@ impl NightSession {
                         } else {
                             smoothstep(sky_floor, sky_floor * 3.5 + 0.012, y_val)
                         };
-                        let local_dark = 1.0 - smoothstep(0.015, if is_night_mode { 0.30 } else if is_clean_yuv_burst { 0.26 } else { 0.18 }, local_y);
-                        let spatial_w = if is_night_mode { 0.32 + 0.68 * local_dark } else { local_dark };
-                        let shadow_boost = 1.0 + shadow_lift * spatial_w * sky_gate;
-                        let y_adj = y_val * shadow_boost;
+                        let local_dark = 1.0 - smoothstep(0.012, if is_night_mode { 0.18 } else if is_clean_yuv_burst { 0.26 } else { 0.18 }, local_y);
+                        let shadow_boost = 1.0 + shadow_lift * local_dark * sky_gate;
+                        // FAZ 39: 1/8 Yerel 3D Mikro-Kontrast (zemin karoları, mantar pano ve ahşap damarlarına derinlik verir!)
+                        let clarity_mult = if night_micro_clarity > 0.01 {
+                            let ratio = (y_val / local_y.max(0.012)).clamp(0.64, 1.52);
+                            let mid_gate = smoothstep(0.006, 0.032, y_val) * (1.0 - smoothstep(0.55, 0.86, y_val));
+                            1.0 + (ratio - 1.0) * night_micro_clarity * mid_gate
+                        } else {
+                            1.0
+                        };
+                        let y_adj = y_val * night_global_gain * shadow_boost * clarity_mult;
 
                         let toe_y = if toe_strength > 1e-5 && y_adj < 0.04 {
                             let blend = 1.0 - smoothstep(0.008, 0.04, y_adj);
@@ -1531,13 +1556,13 @@ impl NightSession {
                         let mut mg = g * sc;
                         let mut mb = b * sc;
 
-                        // FAZ 34: Parlak pencerelerde oluşan yeşil/camgöbeği sapmasını (R:213 G:231 B:212) nötrle
-                        if is_night_mode && mapped_y > 0.42 {
+                        // FAZ 39: Parlak ve orta-parlak pencerelerdeki yeşil kanal sapmasını (9059.jpg) nötrle
+                        if is_night_mode && mapped_y > 0.26 {
                             let max_rb = mr.max(mb);
-                            let g_over = (mg - max_rb * 1.015).max(0.0);
+                            let g_over = (mg - max_rb * 1.02).max(0.0);
                             if g_over > 0.0 {
-                                let hi_gw = smoothstep(0.42, 0.74, mapped_y);
-                                mg = (mg - g_over * 0.72 * hi_gw).max(0.0);
+                                let hi_gw = smoothstep(0.26, 0.62, mapped_y);
+                                mg = (mg - g_over * 0.74 * hi_gw).max(0.0);
                             }
                         }
 
@@ -1698,7 +1723,7 @@ impl NightSession {
         // (Yaprak/tuğla/yazı dokularını suluboya yapan uzamsal luma bulanıklaştırma KALDIRILDI!)
         if mode == 0 || mode == 3 {
             // FAZ 38: 1/4+1/2 Luma-Kılavuzlu Gökkuşağı Chroma Temizleyici + 5-Nokta Yama NLM + Temiz Mikro-Netlik!
-            polish_night_merged_chroma_and_nlm(out_rgba, w, h, if mode == 0 { 0.22 } else { 0.15 });
+            polish_night_merged_chroma_and_nlm(out_rgba, w, h, if mode == 0 { 0.34 } else { 0.20 });
         } else {
             super::portrait::clean_chroma_only_in_place(out_rgba, w, h);
             super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 4);

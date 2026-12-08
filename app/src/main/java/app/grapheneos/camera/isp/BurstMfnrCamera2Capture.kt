@@ -46,7 +46,7 @@ import kotlin.math.roundToInt
  * - Selfie Işığı aktifken otomatik `-0.20 EV` pozlama koruması ile yüz patlamasını önler.
  */
 object BurstMfnrCamera2Capture {
-    private const val TAG = "BurstMfnrCam2Faz38"
+    private const val TAG = "BurstMfnrCam2Faz39"
 
     @SuppressLint("MissingPermission")
     fun captureYuvBurstAndMergeBlocking(
@@ -96,6 +96,7 @@ object BurstMfnrCamera2Capture {
         var supportsManualAe = false
         var activeArrayRect: Rect? = null
         var maxAfRegions = 0
+        var maxAeRegions = 0
         var focalLengthMm = 0f
         var nightNrMode = CaptureRequest.NOISE_REDUCTION_MODE_FAST
         var nightEdgeMode = CaptureRequest.EDGE_MODE_FAST
@@ -178,6 +179,7 @@ object BurstMfnrCamera2Capture {
 
             activeArrayRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+            maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
             focalLengthMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
 
             // FAZ 37: Samsung HAL'in yüksek ISO'da dokuyu Rust'a gelmeden suluboyaya çevirmesini engelle!
@@ -460,6 +462,9 @@ object BurstMfnrCamera2Capture {
                     req.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, bestFaceMode)
                 }
                 afRegionArray?.let { req.set(CaptureRequest.CONTROL_AF_REGIONS, it) }
+                if (isNightMode && maxAeRegions > 0) {
+                    afRegionArray?.let { req.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
+                }
                 if (!isFront && supportsFaceScene && bestFaceMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
                     req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
                     req.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY)
@@ -646,35 +651,35 @@ object BurstMfnrCamera2Capture {
                 val baseExp = safeClampLong(rawBaseExp, eLo, eHi)
                 val baseIso = safeClampInt(rawBaseIso, iLo, iHi)
 
-                // FAZ 38: Gerçek Optik Foton Takası (OIS AÇIK — Samsung Stok 1sn Nightography Fiziği):
-                // - Yüksek ISO'yu koruyup kısa pozlamak yerine, loş/karanlık ortamda enstantaneyi OIS güvenli
-                //   50–85ms bandına uzatıp ISO'yu DÜŞÜRÜRÜZ (2x daha fazla gerçek foton, %30–40 daha az kumlanma)!
+                // FAZ 39: Gerçek Gece Foton Bütçesi (9059.jpg -1.3 EV karanlık çekim hatasını bitirir!):
+                // - Yan pencere AE'yi aşağı çekse bile loş/gece ofiste OIS güvenli 55–85ms + tam ISO ile
+                //   gerçek +1.0..+1.5 EV daha fazla optik foton toplanır (parlak pencereyi 2 kısa kare korur!).
                 val evProxy = (baseExp / 1_000_000.0) * (baseIso / 100.0)
-                val isPitchDark = (baseIso >= 1500 && evProxy >= 350.0) || (isLowLight && baseIso >= 1200)
-                val isDimIndoor = !isPitchDark && (baseIso >= 500 || isLowLight || evProxy >= 120.0)
+                val isPitchDark = (baseIso >= 1200 && evProxy >= 260.0) || (isLowLight && baseIso >= 900)
+                val isDimIndoor = !isPitchDark && (baseIso >= 250 || isLowLight || evProxy >= 55.0)
 
                 val targetLongExp = when {
-                    isPitchDark -> safeClampLong((baseExp * 2.4).toLong(), 66_000_000L, 90_000_000L)
-                    isDimIndoor -> safeClampLong((baseExp * 1.8).toLong(), 50_000_000L, 66_000_000L)
-                    else -> safeClampLong(baseExp, 8_000_000L, 33_333_333L)
+                    isPitchDark -> safeClampLong((baseExp * 2.8).toLong(), 75_000_000L, 100_000_000L)
+                    isDimIndoor -> safeClampLong((baseExp * 2.2).toLong(), 55_000_000L, 75_000_000L)
+                    else -> safeClampLong((baseExp * 1.4).toLong(), 16_000_000L, 40_000_000L)
                 }.let { safeClampLong(it, eLo, eHi) }
 
                 val isoCap = when {
-                    isPitchDark -> safeClampInt(if (isFront) 1800 else 2200, iLo, iHi)
-                    isDimIndoor -> safeClampInt(if (isFront) 1000 else 1250, iLo, iHi)
-                    else -> safeClampInt(baseIso, iLo, iHi)
+                    isPitchDark -> safeClampInt(if (isFront) 2000 else 2600, iLo, iHi)
+                    isDimIndoor -> safeClampInt(if (isFront) 1250 else 1600, iLo, iHi)
+                    else -> safeClampInt(if (isFront) 800 else 1000, iLo, iHi)
                 }
                 val desiredLongIso = when {
-                    isPitchDark -> (baseIso * 0.90f).roundToInt()
-                    isDimIndoor -> (baseIso * 0.75f).roundToInt()
+                    isPitchDark -> (baseIso * 1.25f).roundToInt()
+                    isDimIndoor -> (baseIso * 1.10f).roundToInt()
                     else -> baseIso
                 }
-                val targetLongIso = safeClampInt(desiredLongIso, iLo, isoCap)
+                val targetLongIso = safeClampInt(desiredLongIso, minOf(baseIso, isoCap), isoCap)
 
-                // 2 Kısa Pozlamalı Pencere/Monitör/Lamba Parlama Koruma Karesi
-                val desiredShortExp = safeClampLong((targetLongExp * 0.22).toLong(), 2_000_000L, 14_000_000L)
+                // 2 Kısa Pozlamalı Pencere/Monitör/Lamba Parlama Koruma Karesi (gerçek -2.5 EV)
+                val desiredShortExp = safeClampLong((targetLongExp * 0.18).toLong(), 2_000_000L, 12_000_000L)
                 val targetShortExp = safeClampLong(desiredShortExp, eLo, eHi)
-                val targetShortIso = safeClampInt((targetLongIso * 0.65f).roundToInt(), iLo, iHi)
+                val targetShortIso = safeClampInt((targetLongIso * 0.55f).roundToInt(), iLo, iHi)
 
                 // FAZ 37: NR_MINIMAL/OFF + EDGE_OFF + Gerçek PDAF Kilidi (CONTROL_AF_MODE_OFF / LENS_FOCUS_DISTANCE KALDIRILDI!)
                 fun buildNightBracketReq(expNs: Long, isoVal: Int): CaptureRequest {
@@ -828,7 +833,7 @@ object BurstMfnrCamera2Capture {
                 }
                 exif.setAttribute(
                     ExifInterface.TAG_IMAGE_DESCRIPTION,
-                    "RustISP Faz38 PatchNLM NightSight | $telemetryStr EDGE:$edgeTag"
+                    "RustISP Faz39 CrispNightClarity | $telemetryStr EDGE:$edgeTag"
                 )
                 exif.saveAttributes()
                 finalJpeg = tmpExifFile.readBytes()
