@@ -708,7 +708,46 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun applyHardwareVideo3DnrProfile(fpsRange: Range<Int>) {
+    private data class StabilizationCaps(
+        val supportsOis: Boolean,
+        val supportsVideoStab: Boolean,
+        val supportsPreviewStab: Boolean
+    )
+
+    private fun queryHardwareStabilizationCaps(): StabilizationCaps {
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_BACK
+            } else {
+                CameraCharacteristics.LENS_FACING_FRONT
+            }
+            val targetId = boundPhysicalCameraId ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
+            } ?: return StabilizationCaps(false, false, false)
+
+            val chars = cm.getCameraCharacteristics(targetId)
+            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            val hasOis = (lensFacing == CameraSelector.LENS_FACING_BACK) &&
+                (oisModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true)
+
+            val vsModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            val hasVideoStab = vsModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+            val hasPreviewStab = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                (vsModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION) == true)
+
+            StabilizationCaps(hasOis, hasVideoStab, hasPreviewStab)
+        } catch (_: Exception) {
+            StabilizationCaps(lensFacing == CameraSelector.LENS_FACING_BACK, false, false)
+        }
+    }
+
+    private fun applyHardwareVideo3DnrProfile(
+        fpsRange: Range<Int>,
+        enableVideoStab: Boolean,
+        enablePreviewStab: Boolean,
+        hwCaps: StabilizationCaps
+    ) {
         val cam = camera ?: return
         try {
             val c2Ctrl = Camera2CameraControl.from(cam.cameraControl)
@@ -716,6 +755,34 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
                 .setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+
+            // KRİTİK: Video EIS/PreviewStabilization aktifken OIS'i zorla açıp kontrol döngüsü çakışması yaratma;
+            // yalnızca EIS kapalıyken donanım OIS kullan!
+            if (enablePreviewStab && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && hwCaps.supportsPreviewStab) {
+                b.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                )
+            } else if (enableVideoStab && hwCaps.supportsVideoStab) {
+                b.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                )
+            } else {
+                if (hwCaps.supportsVideoStab || hwCaps.supportsPreviewStab) {
+                    b.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                    )
+                }
+                if (hwCaps.supportsOis) {
+                    b.setCaptureRequestOption(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
+            }
+
             val c2Facing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraCharacteristics.LENS_FACING_BACK
             } else {
@@ -880,15 +947,19 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 val chars = cm.getCameraCharacteristics(id)
                 if (chars.get(CameraCharacteristics.LENS_FACING) != targetFacing) continue
                 val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: continue
-                // Ön kamerada iç mekan ISO'sunu düşürmek için en esnek alt FPS sınırını (ör. 7..30 / 10..30) tercih et
+                // Vizörde 7-15 FPS kaynaklı titreme ve el sarsıntısını önlemek için en az 20-24 FPS tabanı koru!
                 if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                    ranges.filter { it.upper == 30 && it.lower <= 15 }.minByOrNull { it.lower }?.let { return it }
+                    ranges.firstOrNull { it.lower in 24..24 && it.upper == 30 }?.let { return it }
+                    ranges.firstOrNull { it.lower in 20..24 && it.upper == 30 }?.let { return it }
+                    ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
+                    ranges.filter { it.upper >= 30 && it.lower >= 15 }.minByOrNull { it.lower }?.let { return it }
                 }
-                // Loş iç mekanda sensörün düşük ISO için enstantaneyi uzatabilmesi adına adaptif alt sınır
-                ranges.firstOrNull { it.lower in 10..24 && it.upper >= 60 }?.let { return it }
-                ranges.firstOrNull { it.lower in 10..24 && it.upper == 30 }?.let { return it }
+                ranges.firstOrNull { it.lower in 24..30 && it.upper >= 60 }?.let { return it }
+                ranges.firstOrNull { it.lower in 24..24 && it.upper == 30 }?.let { return it }
+                ranges.firstOrNull { it.lower in 20..24 && it.upper == 30 }?.let { return it }
                 ranges.firstOrNull { it.lower == 30 && it.upper >= 60 }?.let { return it }
-                return ranges.filter { it.upper >= 30 }.minByOrNull { it.lower }
+                ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
+                return ranges.filter { it.upper >= 30 }.maxByOrNull { it.lower }
             }
             null
         } catch (_: Exception) {
@@ -1059,16 +1130,17 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         if (!isFront && (selectedZoom < 0.90f || selectedZoom > 1.45f)) {
             return baseSelector to ExtensionMode.NONE
         }
-        // Portre modunda Rust Anatomik Bokeh; Arka 1x Gece modunda Faz 41 Physical ID 5 RAW10 HDR+ çalışsın!
+        // Normal modda (PhotoSubMode.PHOTO) ExtensionMode.AUTO Camera2Interop, OIS, PreviewStabilization
+        // ve SamsungVendorTagEngine anahtarlarını bloke ettiği için doğrudan tam CamX ISP+NPU (ExtensionMode.NONE) kullanılır!
         val candidates = when (photoSubMode) {
             PhotoSubMode.NIGHT -> if (!isFront && RustComputationalBridge.isNativeReady) {
                 emptyList()
             } else {
                 listOf(ExtensionMode.NIGHT)
             }
-            PhotoSubMode.HDR -> listOf(ExtensionMode.HDR, ExtensionMode.AUTO)
-            PhotoSubMode.PHOTO -> listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
-            PhotoSubMode.PORTRAIT -> if (isFront) listOf(ExtensionMode.AUTO) else emptyList()
+            PhotoSubMode.HDR -> listOf(ExtensionMode.HDR)
+            PhotoSubMode.PHOTO -> emptyList()
+            PhotoSubMode.PORTRAIT -> emptyList()
         }
         for (mode in candidates) {
             try {
@@ -1111,10 +1183,38 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         }
         val videoFpsRange = if (isVideoMode) pickAdaptiveVideoFpsRange(selectedFps) else Range(selectedFps, selectedFps)
         val wantVideoHdr10 = isVideoMode && supportsVideoHlg10Bit(provider)
+        val targetCamInfo = resolveTargetCameraInfo(provider)
+        val hwStabCaps = queryHardwareStabilizationCaps()
+        val camxPreviewStabCapable = try {
+            targetCamInfo != null && Preview.getPreviewCapabilities(targetCamInfo).isStabilizationSupported
+        } catch (_: Throwable) {
+            false
+        }
+        val camxVideoStabCapable = try {
+            targetCamInfo != null && Recorder.getVideoCapabilities(targetCamInfo).isStabilizationSupported
+        } catch (_: Throwable) {
+            false
+        }
+        val wantVideoEis = if (isVideoMode) {
+            if (lensFacing == CameraSelector.LENS_FACING_FRONT) settings.frontVideoEis else settings.videoSuperSteady
+        } else {
+            false
+        }
+        val enableVideoPreviewStab = isVideoMode && wantVideoEis && (camxPreviewStabCapable || hwStabCaps.supportsPreviewStab)
+        val enableVideoEis = isVideoMode && wantVideoEis && (camxVideoStabCapable || hwStabCaps.supportsVideoStab || enableVideoPreviewStab)
+        // Ön kamerada OIS olmadığından Fotoğraf vizöründe PreviewStabilization açarak el titremesini kes
+        val enableFrontPhotoPreviewStab = !isVideoMode && !useVendorExt &&
+            lensFacing == CameraSelector.LENS_FACING_FRONT &&
+            (camxPreviewStabCapable || hwStabCaps.supportsPreviewStab)
 
         // FAZ 22 KRİTİK DÜZELTME: Samsung ProVisual Extension aktifken Preview üzerine Camera2Interop
         // zorlaması YAPILMAZ (Samsung OEM Extensions kütüphanesi Camera2Interop çakışmasında MFNR'ı düşürür!)
         if (!useVendorExt) {
+            if ((enableVideoPreviewStab || enableFrontPhotoPreviewStab) && camxPreviewStabCapable) {
+                try {
+                    previewBuilder.setPreviewStabilizationEnabled(true)
+                } catch (_: Throwable) {}
+            }
             val previewExt = Camera2Interop.Extender(previewBuilder)
             previewExt.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AF_MODE,
@@ -1142,14 +1242,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             }
             previewExt.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
             )
-            if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                previewExt.setCaptureRequestOption(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                )
-            }
             if (isVideoMode) {
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_MODE,
@@ -1160,15 +1254,26 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     CaptureRequest.CONTROL_AWB_MODE_AUTO
                 )
                 previewExt.setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
-                )
-                previewExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                     videoFpsRange
                 )
-                // FAZ 35: Samsung ProVisual AI Video ISP'nin yerel NPU 3DNR ve ton eğrisini bozmamak için
-                // yalnızca NOISE_REDUCTION_HIGH_QUALITY + Samsung ShootingMode(3) + MCTF sinyali gönderilir!
+                // Android Camera2 kuralı: EIS/PreviewStabilization açıkken OIS ayrıca zorlanmaz (çakışan kontrol döngüsü titreme yapar)
+                if (enableVideoPreviewStab && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && hwStabCaps.supportsPreviewStab) {
+                    previewExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                    )
+                } else if (enableVideoEis && hwStabCaps.supportsVideoStab) {
+                    previewExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    )
+                } else if (hwStabCaps.supportsOis) {
+                    previewExt.setCaptureRequestOption(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
                 previewExt.setCaptureRequestOption(
                     CaptureRequest.NOISE_REDUCTION_MODE,
                     CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
@@ -1178,12 +1283,33 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 } else {
                     previewBuilder.setDynamicRange(DynamicRange.SDR)
                 }
-            } else if (photoSubMode != PhotoSubMode.NIGHT) {
-                pickSmoothPreviewFpsRange()?.let { fpsRange ->
+            } else {
+                if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    if (hwStabCaps.supportsVideoStab || hwStabCaps.supportsPreviewStab) {
+                        previewExt.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                        )
+                    }
+                    if (hwStabCaps.supportsOis) {
+                        previewExt.setCaptureRequestOption(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
+                } else if (enableFrontPhotoPreviewStab && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && hwStabCaps.supportsPreviewStab) {
                     previewExt.setCaptureRequestOption(
-                        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                        fpsRange
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
                     )
+                }
+                if (photoSubMode != PhotoSubMode.NIGHT) {
+                    pickSmoothPreviewFpsRange()?.let { fpsRange ->
+                        previewExt.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                            fpsRange
+                        )
+                    }
                 }
             }
             val c2FacingPrev = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
@@ -1240,14 +1366,6 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     MirrorMode.MIRROR_MODE_OFF
                 }
 
-                // Ön kamerada kırpma/düşük ışık yumuşaması yapmamak için EIS ayrı kontrol edilir;
-                // arka kamerada optik OIS daima açık kalır, EIS ayara bağlıdır.
-                val enableVideoEis = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                    settings.frontVideoEis
-                } else {
-                    settings.videoSuperSteady
-                }
-
                 fun buildVideoCaptureFor(dr: DynamicRange): VideoCapture<Recorder> {
                     return VideoCapture.Builder(recorder)
                         .setDynamicRange(dr)
@@ -1269,10 +1387,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     } catch (hdrErr: Exception) {
                         Log.w(TAG, "10-bit HLG Video bağlanamadı, SDR'ye düşülüyor", hdrErr)
                         provider.unbindAll()
-                        val sdrPreview = Preview.Builder()
+                        val sdrPreviewBuilder = Preview.Builder()
                             .setResolutionSelector(previewResSelector)
                             .setDynamicRange(DynamicRange.SDR)
-                            .build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                        if (enableVideoPreviewStab && camxPreviewStabCapable) {
+                            try { sdrPreviewBuilder.setPreviewStabilizationEnabled(true) } catch (_: Throwable) {}
+                        }
+                        val sdrPreview = sdrPreviewBuilder.build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
                         val sdrVc = buildVideoCaptureFor(DynamicRange.SDR)
                         videoCapture = sdrVc
                         camera = provider.bindToLifecycle(this, finalSelector, sdrPreview, sdrVc)
@@ -1281,13 +1402,24 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 } else {
                     val sdrVc = buildVideoCaptureFor(DynamicRange.SDR)
                     videoCapture = sdrVc
-                    camera = provider.bindToLifecycle(this, finalSelector, preview, sdrVc)
+                    camera = try {
+                        provider.bindToLifecycle(this, finalSelector, preview, sdrVc)
+                    } catch (stabErr: Exception) {
+                        if (enableVideoPreviewStab) {
+                            Log.w(TAG, "Önizleme video sabitlemesi reddedildi, VideoCapture EIS ile bağlanıyor", stabErr)
+                            provider.unbindAll()
+                            val fallbackPreview = Preview.Builder()
+                                .setResolutionSelector(previewResSelector)
+                                .setDynamicRange(DynamicRange.SDR)
+                                .build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                            provider.bindToLifecycle(this, finalSelector, fallbackPreview, sdrVc)
+                        } else {
+                            throw stabErr
+                        }
+                    }
                     activeVideoIsHdr10 = false
                 }
-                // FAZ 23 KRİTİK: VideoCapture bağlandıktan hemen sonra Camera2CameraControl üzerinden
-                // donanım MCTF zamansal 3DNR (NOISE_REDUCTION_HIGH_QUALITY + EDGE_MODE_HIGH_QUALITY)
-                // kesin olarak aktif oturuma uygulanır (alt bölgedeki dans eden koyu gürültüyü bitirir!).
-                applyHardwareVideo3DnrProfile(videoFpsRange)
+                applyHardwareVideo3DnrProfile(videoFpsRange, enableVideoEis, enableVideoPreviewStab, hwStabCaps)
             } else {
                 activeVideoIsHdr10 = false
                 videoCapture = null
@@ -1353,7 +1485,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
                 capExt.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
                 )
                 if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                     capExt.setCaptureRequestOption(
@@ -1382,20 +1514,29 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                             CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
                         )
                     }
-                    capExt.setCaptureRequestOption(
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                    )
+                    if (hwStabCaps.supportsOis) {
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
                 } else {
-                    // FAZ 19: Ön kamerada EDGE_MODE zorlamadan (sıfır pürüzlü keskinleştirme) donanım
-                    // NOISE_REDUCTION + HOT_PIXEL + ABERRATION HIGH_QUALITY açılır -> gölge gürültüsü düşer!
+                    // Ön kamera tam CamX ISP+NPU: EDGE_FAST + NR_HIGH_QUALITY + Lens Shading + Distortion + Chromatic Aberration
                     capExt.setCaptureRequestOption(
                         CaptureRequest.CONTROL_AWB_MODE,
                         CaptureRequest.CONTROL_AWB_MODE_AUTO
                     )
                     capExt.setCaptureRequestOption(
+                        CaptureRequest.EDGE_MODE,
+                        CaptureRequest.EDGE_MODE_FAST
+                    )
+                    capExt.setCaptureRequestOption(
                         CaptureRequest.NOISE_REDUCTION_MODE,
                         CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    )
+                    capExt.setCaptureRequestOption(
+                        CaptureRequest.SHADING_MODE,
+                        CaptureRequest.SHADING_MODE_HIGH_QUALITY
                     )
                     capExt.setCaptureRequestOption(
                         CaptureRequest.HOT_PIXEL_MODE,
@@ -1405,6 +1546,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
                     )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        capExt.setCaptureRequestOption(
+                            CaptureRequest.DISTORTION_CORRECTION_MODE,
+                            CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                        )
+                    }
                 }
                 val c2FacingCap = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                     CameraCharacteristics.LENS_FACING_BACK
@@ -1412,7 +1559,8 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     CameraCharacteristics.LENS_FACING_FRONT
                 }
                 SamsungVendorTagEngine.applyToCameraXExtender(
-                    this, settings, c2FacingCap, boundPhysicalCameraId, capExt, false
+                    this, settings, c2FacingCap, boundPhysicalCameraId, capExt, false,
+                    isNight = (photoSubMode == PhotoSubMode.NIGHT)
                 )
                 } // end if (!useVendorExt)
 
@@ -1430,6 +1578,13 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                         activeExtensionMode = ExtensionMode.NONE
                         provider.unbindAll()
                         provider.bindToLifecycle(this, baseSelector, preview, imageCapture)
+                    } else if (enableFrontPhotoPreviewStab) {
+                        Log.w(TAG, "Ön foto PreviewStabilization reddedildi, standart önizlemeye düşülüyor", extBindErr)
+                        provider.unbindAll()
+                        val plainPreview = Preview.Builder()
+                            .setResolutionSelector(previewResSelector)
+                            .build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                        provider.bindToLifecycle(this, baseSelector, plainPreview, imageCapture)
                     } else {
                         throw extBindErr
                     }
@@ -1532,11 +1687,10 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.trueDetailSkinEngine -> "Ön • 12MP Pro Detay + Doğal Ton"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.trueYuvBurstMfnr -> "Ön • 12MP Still-MFNR"
             lensFacing == CameraSelector.LENS_FACING_FRONT && settings.adaptiveWaveletDenoise -> "Ön • 12MP + Wavelet Temiz"
-            lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön Kamera • 12MP ProVisual"
+            lensFacing == CameraSelector.LENS_FACING_FRONT -> "Ön • 12MP ProVisual ISP+NPU"
             activeExtensionMode == ExtensionMode.NIGHT -> "Gece • ProVisual Nightography"
             activeExtensionMode == ExtensionMode.HDR -> "HDR • ProVisual Donanım HDR"
-            activeExtensionMode == ExtensionMode.AUTO -> "Fotoğraf • ProVisual AUTO"
-            else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else if (settings.adaptiveWaveletDenoise) "Fotoğraf • 12MP + Wavelet" else "Fotoğraf • 12MP ProVisual"
+            else -> if (settings.proClarityEnabled) "Fotoğraf • 12MP Pro-Clarity" else "Fotoğraf • 12MP ProVisual ISP+NPU"
         }
         statusText.text = if (RootPrivilegedCameraBridge.isActive(settings)) "$engineTag • ROOT" else engineTag
     }
@@ -2242,7 +2396,9 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
         // - Fotoğraf zaten temizse (gündüz/düşük ISO): ORİJİNAL DOKUNULMAMIŞ HAL JPEG BAYTLARI kaydedilir (0% kayıp)!
         // - Loş/ters ışık kaba yüksek-ISO kumlanması varsa: 2-ölçek Chroma + 3-geçişli À-Trous Luma ile
         //   renk ve cilt tonunu %0 bozmadan temizleyip %98 kalitede kaydeder!
+        // Arka Plan Pro / Gemini AI açıkken ek ikinci wavelet sıkıştırmasını atla (doğrudan saf HAL JPEG üzerine 1 kez çalışsın!)
         if (resolutionTier == ResolutionTier.MP_12 &&
+            !settings.isBackgroundEnhanceActive() &&
             (settings.adaptiveWaveletDenoise || settings.trueDetailSkinEngine) &&
             RustComputationalBridge.isNativeReady
         ) {
@@ -2255,7 +2411,12 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
             return
         }
 
-        captureDirectHardwarePhoto()
+        if (useSelfieLight && lensFacing == CameraSelector.LENS_FACING_FRONT) {
+            activateSelfieIllumination()
+            mainHandler.postDelayed({ captureDirectHardwarePhoto() }, 420L)
+        } else {
+            captureDirectHardwarePhoto()
+        }
     }
 
     private fun captureAdaptiveWaveletPhoto() {

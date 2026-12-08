@@ -123,7 +123,7 @@ object ProBackgroundProcessor {
         val useAi = settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()
         val apiKey = if (useAi) settings.getGeminiApiKey() else ""
         val modelId = settings.geminiModel
-        val jpegQ = settings.jpegQuality.coerceIn(95, 99)
+        val jpegQ = settings.jpegQuality.coerceIn(98, 99)
 
         pendingCount.incrementAndGet()
         bgExecutor.execute {
@@ -154,12 +154,22 @@ object ProBackgroundProcessor {
                     } catch (_: Exception) {}
                 }
 
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(origBytes, 0, origBytes.size, boundsOpts)
+                val totalPx = boundsOpts.outWidth.toLong() * boundsOpts.outHeight.toLong()
+                if (totalPx > 52_000_000L) {
+                    Log.i(TAG, "Ultra yüksek çözünürlük (${boundsOpts.outWidth}x${boundsOpts.outHeight}) OOM koruması nedeniyle saf korunuyor")
+                    onCompleted(false, "${(totalPx / 1_000_000L)}MP Orijinal Korundu")
+                    return@execute
+                }
+
                 val opts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inScaled = false
                 }
                 bmp = BitmapFactory.decodeByteArray(origBytes, 0, origBytes.size, opts) ?: return@execute
 
-                // EXIF yönlendirmesini (döndürme + yatay/dikey aynalama) piksele uygula
+                // EXIF yönlendirmesini (döndürme + yatay/dikey aynalama) piksele kayıpsız (filter=false) uygula
                 val rotDeg = when (orientation) {
                     ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90f
                     ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180f
@@ -175,7 +185,7 @@ object ProBackgroundProcessor {
                         if (flipH) postScale(-1f, 1f, bmp.width / 2f, bmp.height / 2f)
                         if (rotDeg != 0f) postRotate(rotDeg)
                     }
-                    val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                    val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, false)
                     if (rotated != bmp) bmp.recycle()
                     bmp = rotated
                 }
@@ -193,12 +203,20 @@ object ProBackgroundProcessor {
                     null
                 }
 
-                val d = aiDirectives ?: GeminiAiDirectorClient.analyzeLocalPhotoSceneDirectives(
+                val rawD = aiDirectives ?: GeminiAiDirectorClient.analyzeLocalPhotoSceneDirectives(
                     bmp = bmp,
                     isFront = isFront,
                     isNight = isNight,
                     isPortrait = isPortrait
                 )
+                val d = if (isPortrait) {
+                    rawD.copy(
+                        deconvStrength = rawD.deconvStrength.coerceAtMost(0.32f),
+                        microClarity = rawD.microClarity.coerceAtMost(0.14f)
+                    )
+                } else {
+                    rawD
+                }
                 val actuallyUsedAi = (aiDirectives != null)
 
                 val w = bmp.width
@@ -395,6 +413,7 @@ object ProBackgroundProcessor {
                     }
                     is ProVideoGpuEnhancer.VideoEnhanceResult.Success -> {
                         val tmpOut = res.file
+                        val hdrTag = if (res.wasHdr10) " 10-bit HDR" else ""
                         try {
                             var finalUri: Uri = uri
                             var overwritten = false
@@ -467,9 +486,9 @@ object ProBackgroundProcessor {
                             notifyMediaUpdated(appCtx, finalUri)
 
                             val summaryText = if (useAi && !actuallyUsedAi) {
-                                "${grade.note} (AI çevrimdışı -> Yerel Pro)"
+                                "${grade.note}$hdrTag (AI çevrimdışı -> Yerel Pro)"
                             } else {
-                                grade.note
+                                "${grade.note}$hdrTag"
                             }
                             Log.i(TAG, "Arka plan Pro video tamamlandı (AI=$actuallyUsedAi, uri=$finalUri, note=$summaryText)")
                             onCompleted(actuallyUsedAi, summaryText)

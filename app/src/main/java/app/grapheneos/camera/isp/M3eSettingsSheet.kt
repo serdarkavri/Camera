@@ -477,68 +477,11 @@ object M3eSettingsSheet {
         // ==================== 6. ARKA PLAN PRO İŞLEME & GEMINI AI ====================
         addSectionHeader("ARKA PLAN PRO İŞLEME & GEMINI AI")
 
-        var syncBgToggleVisual: ((Boolean) -> Unit)? = null
-        run {
-            var state = settings.bgProProcessingEnabled
-            val row = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = M3eTheme.roundedRect(activity, Color.parseColor("#1D2026"), 14)
-                setPadding(M3eTheme.dp(activity, 14), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 12), M3eTheme.dp(activity, 10))
-            }
-            val textCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-            textCol.addView(TextView(activity).apply {
-                text = "Arka Planda Pro İşleme (Foto + Video)"
-                textSize = 13f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(M3eTheme.TEXT_PRIMARY)
-            })
-            textCol.addView(TextView(activity).apply {
-                text = "Sahne-uyarlamalı Rust PSF optik dekonvolüsyon, renk dengesi ve SDR GPU video netlik motoru"
-                textSize = 10.8f
-                setTextColor(M3eTheme.TEXT_MUTED)
-            })
-            row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = M3eTheme.dp(activity, 10)
-            })
-            val pill = TextView(activity).apply {
-                textSize = 11f
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                minWidth = M3eTheme.dp(activity, 56)
-                setPadding(M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 5))
-            }
-            fun renderBg() {
-                pill.text = if (state) "AÇIK" else "KAPALI"
-                pill.setTextColor(if (state) M3eTheme.ON_PRIMARY_CONTAINER else M3eTheme.TEXT_SECONDARY)
-                pill.background = M3eTheme.roundedRect(
-                    activity,
-                    if (state) M3eTheme.PRIMARY_CONTAINER else M3eTheme.SURFACE_DARK,
-                    14
-                )
-            }
-            renderBg()
-            syncBgToggleVisual = { newVal ->
-                state = newVal
-                renderBg()
-            }
-            row.addView(pill)
-            row.setOnClickListener {
-                state = !state
-                renderBg()
-                settings.bgProProcessingEnabled = state
-                if (!state && settings.geminiAiEnhanceEnabled) {
-                    settings.geminiAiEnhanceEnabled = false
-                }
-                onSettingsChanged(false)
-            }
-            content.addView(
-                row,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = M3eTheme.dp(activity, 7)
-                }
-            )
-        }
+        addToggleRow(
+            title = "Arka Planda Pro İşleme (Yerel Foto + Video)",
+            subtitle = "Gemini kapalıyken dahi sahne-uyarlamalı Rust PSF dekonvolüsyon ve 10-bit/SDR GPU video motorunu çalıştırır",
+            initial = settings.bgProProcessingEnabled
+        ) { settings.bgProProcessingEnabled = it }
 
         fun formatModelLabel(m: String): String =
             if (m == "auto") "Oto En Yeni (Gemini 3/4)" else m
@@ -690,11 +633,9 @@ object M3eSettingsSheet {
                     settings.setGeminiApiKey(entered)
                     if (settings.hasGeminiApiKey()) {
                         settings.geminiAiEnhanceEnabled = true
-                        settings.bgProProcessingEnabled = true
-                        syncBgToggleVisual?.invoke(true)
                         apiStatusSubtitle.text = "${formatModelLabel(chosenModel)} • ${settings.getMaskedGeminiApiKey()} (Aktif)"
                         apiStatusSubtitle.setTextColor(M3eTheme.STABILITY_GOOD)
-                        Toast.makeText(activity, "Gemini AI ve Arka Plan Pro aktif edildi.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activity, "Gemini AI aktif edildi (Foto + Video).", Toast.LENGTH_SHORT).show()
                     } else {
                         settings.geminiAiEnhanceEnabled = false
                         apiStatusSubtitle.text = "Geçersiz/boş anahtar — yerel Sahne-Uyarlamalı Rust + GPU aktif"
@@ -729,17 +670,13 @@ object M3eSettingsSheet {
 
         addToggleRow(
             title = "Gemini AI Görüntü & Video Geliştirme",
-            subtitle = "Güncel Gemini 3/4 modelleriyle sahneyi analiz edip Rust ISP & GPU video parametrelerini yönetir",
+            subtitle = "Güncel Gemini 3/4 modelleriyle tüm Fotoğraf, Portre, Gece, HDR ve Video (10-bit HLG dahil) modlarını yönetir",
             initial = settings.geminiAiEnhanceEnabled
         ) { enabled ->
             settings.geminiAiEnhanceEnabled = enabled
-            if (enabled) {
-                settings.bgProProcessingEnabled = true
-                syncBgToggleVisual?.invoke(true)
-                if (!settings.hasGeminiApiKey()) {
-                    Toast.makeText(activity, "Önce Gemini API anahtarınızı girin.", Toast.LENGTH_SHORT).show()
-                    openGeminiApiKeyDialog()
-                }
+            if (enabled && !settings.hasGeminiApiKey()) {
+                Toast.makeText(activity, "Önce Gemini API anahtarınızı girin.", Toast.LENGTH_SHORT).show()
+                openGeminiApiKeyDialog()
             }
         }
 

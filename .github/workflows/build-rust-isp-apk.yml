@@ -61,19 +61,25 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
 
-      - name: Prepare Release APK
+      - name: Prepare Release APK & Root Bridge Module
         run: |
           mkdir -p release_assets
           APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
           echo "Found APK: $APK_SRC"
           cp "$APK_SRC" release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
+          if [ -d magisk_module_src ] && [ -f magisk_module_src/module.prop ]; then
+            chmod 0755 magisk_module_src/customize.sh magisk_module_src/post-fs-data.sh magisk_module_src/service.sh || true
+            (cd magisk_module_src && zip -r -9 ../release_assets/S25U-RustISP-RootBridge-Module-v29.zip .)
+          elif [ -f S25U-RustISP-RootBridge-Module-v29.zip ]; then
+            cp S25U-RustISP-RootBridge-Module-v29.zip release_assets/
+          fi
           ls -lh release_assets/
 
-      - name: Upload S25 Ultra Rust ISP APK Artifact
+      - name: Upload S25 Ultra Rust ISP Artifacts (APK + Root Module)
         uses: actions/upload-artifact@v4
         with:
           name: GrapheneOS-Camera-RustISP-S25Ultra-debug
-          path: release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk
+          path: release_assets/
           retention-days: 30
 
       - name: Publish GitHub Release
@@ -81,8 +87,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v0.3.0-s25ultra-b${{ github.run_number }}"
+          ASSETS=(release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk)
+          if [ -f release_assets/S25U-RustISP-RootBridge-Module-v29.zip ]; then
+            ASSETS+=(release_assets/S25U-RustISP-RootBridge-Module-v29.zip)
+          fi
           gh release create "$TAG" \
-            release_assets/GrapheneOS-Camera-RustISP-S25Ultra-v0.3.0-debug.apk \
+            "${ASSETS[@]}" \
             --target "${{ github.sha }}" \
             --title "GrapheneOS Camera + Rust ISP v0.3.0 (S25 Ultra Optimized - Build #${{ github.run_number }})" \
             --notes-file README.md \

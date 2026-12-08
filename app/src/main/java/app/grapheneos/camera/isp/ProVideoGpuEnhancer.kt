@@ -19,6 +19,8 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import java.io.File
@@ -30,14 +32,22 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * FAZ 34: Sıfır Harici Kütüphaneli Adreno GPU Arka Plan Pro Video Geliştirici.
- * - `MediaExtractor` + `MediaCodec` + `EGL14/GLES20` Fragment Shader + `MediaMuxer` ile
- *   çekim sonrası videoları arka planda mikro-netlik, beyaz dengesi, parlama omuzu ve
- *   kontrastla işler, ses kanalını kayıpsız aktarır.
- * - 10-bit HLG / PQ HDR videoları tespit edip 8-bit SDR shader ile bozmadan güvenle atlar.
+ * FAZ 42.2: Adreno GPU Arka Plan Pro Video Geliştirici (8-bit SDR + 10-bit HLG/PQ HDR Destekli).
+ * - `MediaExtractor` + `MediaCodec` (HEVC 10-bit Main10 / HEVC 8-bit / AVC) + `EGL14/GLES` Shader + `MediaMuxer`
+ *   ile çekim sonrası videoları arka planda işler, ses kanalını kayıpsız aktarır.
+ * - 10-bit HLG/PQ videolarda `EGL_EXT_gl_colorspace_bt2020_hlg` / `_pq` + 10-bit/FP16 yüzey açar ve
+ *   BT.2020 HDR eğrisini koruyarak (parlamaları ezmeden) geliştirir; sürücü desteklemiyorsa kayıpsız atlar.
  */
 object ProVideoGpuEnhancer {
-    private const val TAG = "ProVideoGpuFaz34"
+    private const val TAG = "ProVideoGpuFaz42"
+
+    private const val EGL_GL_COLORSPACE_KHR = 0x309D
+    private const val EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340
+    private const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
+    private const val EGL_COLOR_COMPONENT_TYPE_EXT = 0x3339
+    private const val EGL_COLOR_COMPONENT_TYPE_FIXED_EXT = 0x333A
+    private const val EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT = 0x333B
+    private const val EGL_RECORDABLE_ANDROID = 0x3142
 
     private const val VERTEX_SHADER = """
         uniform mat4 uMVPMatrix;
@@ -53,7 +63,7 @@ object ProVideoGpuEnhancer {
 
     private const val FRAGMENT_SHADER = """
         #extension GL_OES_EGL_image_external : require
-        precision mediump float;
+        precision highp float;
         varying vec2 vTexCoord;
         uniform samplerExternalOES sTexture;
         uniform vec2 uTexelSize;
@@ -63,9 +73,11 @@ object ProVideoGpuEnhancer {
         uniform float uClarity;
         uniform float uHiRolloff;
         uniform float uSat;
+        uniform float uIsHdr10;
 
         float luma(vec3 c) {
-            return dot(c, vec3(0.2126, 0.7152, 0.0722));
+            vec3 coeff = mix(vec3(0.2126, 0.7152, 0.0722), vec3(0.2627, 0.6780, 0.0593), step(0.5, uIsHdr10));
+            return dot(c, coeff);
         }
 
         void main() {
@@ -81,39 +93,56 @@ object ProVideoGpuEnhancer {
             float det = y0 - luma(avg4);
             float ad = abs(det);
             float gate = smoothstep(0.005, 0.016, ad) * (1.0 - smoothstep(0.12, 0.21, ad));
-            float lGate = smoothstep(0.05, 0.13, y0) * (1.0 - smoothstep(0.89, 0.98, y0));
-            float boost = clamp(det * (uClarity * 1.35) * gate * lGate, -0.068, 0.068);
+            float hiGateHi = mix(0.98, 0.995, step(0.5, uIsHdr10));
+            float lGate = smoothstep(0.05, 0.13, y0) * (1.0 - smoothstep(0.88, hiGateHi, y0));
+            float clarScale = mix(1.32, 0.95, step(0.5, uIsHdr10));
+            float boost = clamp(det * (uClarity * clarScale) * gate * lGate, -0.062, 0.062);
             c = clamp(c + vec3(boost), 0.0, 1.0);
 
-            // Beyaz dengesi & pozlama
-            c = max(c * uWb * uExposure, vec3(0.0));
+            // Beyaz dengesi & pozlama (10-bit HLG/PQ parlak speküler tavanını ezmeden uygular)
+            float expEff = mix(uExposure, 1.0 + (uExposure - 1.0) * 0.55, step(0.5, uIsHdr10));
+            vec3 wbEff = mix(uWb, mix(vec3(1.0), uWb, 0.75), step(0.5, uIsHdr10));
+            c = max(c * wbEff * expEff, vec3(0.0));
 
-            // Parlak alan yeşil sapmasını yumuşat + pürüzsüz parlama omuzu
-            float y1 = luma(c);
-            if (y1 > 0.55) {
-                float maxRb = max(c.r, c.b);
-                float gOver = max(c.g - maxRb * 1.02, 0.0);
-                c.g -= gOver * 0.45 * smoothstep(0.55, 0.85, y1);
-            }
-            float shoulder = 1.0 - 0.28 * uHiRolloff;
-            if (y1 > shoulder) {
-                float hr = max(0.02, 1.0 - shoulder);
-                float ex = y1 - shoulder;
-                float mapped = shoulder + (hr * ex) / (hr + ex);
-                c *= mapped / max(y1, 1e-4);
+            if (uIsHdr10 < 0.5) {
+                float y1 = luma(c);
+                if (y1 > 0.55) {
+                    float maxRb = max(c.r, c.b);
+                    float gOver = max(c.g - maxRb * 1.02, 0.0);
+                    c.g -= gOver * 0.45 * smoothstep(0.55, 0.85, y1);
+                }
+                float shoulder = 1.0 - 0.28 * uHiRolloff;
+                if (y1 > shoulder) {
+                    float hr = max(0.02, 1.0 - shoulder);
+                    float ex = y1 - shoulder;
+                    float mapped = shoulder + (hr * ex) / (hr + ex);
+                    c *= mapped / max(y1, 1e-4);
+                }
+                c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
+            } else {
+                // 10-bit HLG/PQ: SDR difüz beyaz (0.38) çevresinde nazik kontrast; [0.85..1.0] HDR tepe korunur
+                float y1 = luma(c);
+                float shoulder = 0.90 - 0.05 * uHiRolloff;
+                if (y1 > shoulder) {
+                    float hr = max(0.02, 1.0 - shoulder);
+                    float ex = y1 - shoulder;
+                    float mapped = shoulder + (hr * ex) / (hr + ex);
+                    c *= mapped / max(y1, 1e-4);
+                }
+                float cHdr = 1.0 + (uContrast - 1.0) * 0.65;
+                c = clamp((c - 0.38) * cHdr + 0.38, 0.0, 1.0);
             }
 
-            // Nazik orta-ton kontrast + doğal doygunluk
-            c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
             float y2 = luma(c);
-            c = clamp(mix(vec3(y2), c, uSat), 0.0, 1.0);
+            float satEff = mix(uSat, 1.0 + (uSat - 1.0) * 0.72, step(0.5, uIsHdr10));
+            c = clamp(mix(vec3(y2), c, satEff), 0.0, 1.0);
 
             gl_FragColor = vec4(c, 1.0);
         }
     """
 
     sealed class VideoEnhanceResult {
-        data class Success(val file: File) : VideoEnhanceResult()
+        data class Success(val file: File, val wasHdr10: Boolean) : VideoEnhanceResult()
         object SkippedHdr10Bit : VideoEnhanceResult()
         object SkippedTooLong : VideoEnhanceResult()
         data class Failed(val reason: String) : VideoEnhanceResult()
@@ -125,10 +154,19 @@ object ProVideoGpuEnhancer {
         directives: GeminiAiDirectorClient.VideoGradeDirectives
     ): File? = (enhanceVideoWithStatus(context, inputUri, directives) as? VideoEnhanceResult.Success)?.file
 
-    /**
-     * Başarılı olursa işlenmiş geçici MP4 dosyasını `Success(file)` olarak döner;
-     * 10-bit HLG/PQ HDR veya >90sn kliplerde açık durum kodu döner (arayüz asla kuyrukta asılı kalmaz!).
-     */
+    private fun safeInt(fmt: MediaFormat, key: String, fallback: Int): Int {
+        if (!fmt.containsKey(key)) return fallback
+        return try {
+            fmt.getInteger(key)
+        } catch (_: Throwable) {
+            try {
+                fmt.getFloat(key).toInt()
+            } catch (_: Throwable) {
+                fallback
+            }
+        }
+    }
+
     fun enhanceVideoWithStatus(
         context: Context,
         inputUri: Uri,
@@ -140,6 +178,7 @@ object ProVideoGpuEnhancer {
         var muxer: MediaMuxer? = null
         var eglState: EglHelper? = null
         var frameSync: OutputSurfaceHelper? = null
+        var cbThread: HandlerThread? = null
         val outFile = File(context.cacheDir, "pro_vid_${System.currentTimeMillis()}.mp4")
 
         try {
@@ -155,7 +194,6 @@ object ProVideoGpuEnhancer {
                 try { retriever.release() } catch (_: Exception) {}
             }
 
-            // Pil ve depolama koruması: 90 saniyeden uzun kliplerde arka plan yeniden kodlamasını atla
             if (durationMs > 90_000L) {
                 Log.i(TAG, "Video 90sn'den uzun ($durationMs ms), orijinal korunuyor.")
                 return VideoEnhanceResult.SkippedTooLong
@@ -180,52 +218,115 @@ object ProVideoGpuEnhancer {
             }
 
             val vFmt = videoFormat ?: return VideoEnhanceResult.Failed("Video kanalı yok")
-            // 10-bit HLG (7) / PQ (6) HDR koruması: 8-bit SDR GLES shader ile 10-bit HDR videoyu ASLA bozma!
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && vFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                val transfer = vFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
-                if (transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
-                    Log.i(TAG, "10-bit HDR (transfer=$transfer) tespit edildi, orijinal 10-bit kayıt korunuyor.")
-                    return VideoEnhanceResult.SkippedHdr10Bit
-                }
+            val decMime = vFmt.getString(MediaFormat.KEY_MIME) ?: return VideoEnhanceResult.Failed("MIME yok")
+
+            val transfer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                safeInt(vFmt, MediaFormat.KEY_COLOR_TRANSFER, 0)
+            } else {
+                0
+            }
+            val colorStd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                safeInt(vFmt, MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            } else {
+                0
+            }
+            val colorRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                safeInt(vFmt, MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            } else {
+                0
             }
 
-            val width = vFmt.getInteger(MediaFormat.KEY_WIDTH)
-            val height = vFmt.getInteger(MediaFormat.KEY_HEIGHT)
-            val fps = if (vFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                vFmt.getInteger(MediaFormat.KEY_FRAME_RATE).coerceIn(24, 60)
-            } else {
-                30
-            }
-            val origBitrate = if (vFmt.containsKey(MediaFormat.KEY_BIT_RATE)) vFmt.getInteger(MediaFormat.KEY_BIT_RATE) else 0
+            val isHlg = (transfer == MediaFormat.COLOR_TRANSFER_HLG)
+            val isPq = (transfer == MediaFormat.COLOR_TRANSFER_ST2084)
+            val isHdr10 = (isHlg || isPq)
+
+            val width = safeInt(vFmt, MediaFormat.KEY_WIDTH, 1920)
+            val height = safeInt(vFmt, MediaFormat.KEY_HEIGHT, 1080)
+            val fps = safeInt(vFmt, MediaFormat.KEY_FRAME_RATE, 30).coerceIn(24, 60)
+            val origBitrate = safeInt(vFmt, MediaFormat.KEY_BIT_RATE, 0)
             val defaultBitrate = if (width >= 3800 || height >= 3800) {
-                if (fps >= 55) 52_000_000 else 42_000_000
+                if (fps >= 55) 54_000_000 else 44_000_000
             } else {
                 if (fps >= 55) 26_000_000 else 20_000_000
             }
             val bitrate = maxOf(origBitrate, defaultBitrate)
 
-            val outFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            val preferHevc = isHdr10 || decMime == MediaFormat.MIMETYPE_VIDEO_HEVC || (width >= 3800 && fps >= 55)
+            val encMime = if (preferHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+
+            fun buildEncoderFormat(mime: String, hdr10Mode: Boolean): MediaFormat {
+                return MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    if (hdr10Mode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        val prof = if (isPq) {
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                        } else {
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                        }
+                        setInteger(MediaFormat.KEY_PROFILE, prof)
+                        setInteger(
+                            MediaFormat.KEY_COLOR_STANDARD,
+                            if (colorStd > 0) colorStd else MediaFormat.COLOR_STANDARD_BT2020
+                        )
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, transfer)
+                        if (colorRange > 0) setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && colorStd > 0 && transfer > 0) {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, colorStd)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, transfer)
+                        if (colorRange > 0) setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
+                    }
+                }
             }
 
-            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder = enc
-            enc.configure(outFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val encInputSurface = enc.createInputSurface()
-            enc.start()
+            var enc: MediaCodec? = null
+            var encInputSurface: Surface? = null
+            var egl: EglHelper? = null
 
-            val egl = EglHelper(encInputSurface)
+            if (isHdr10) {
+                try {
+                    val hdrEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    hdrEnc.configure(buildEncoderFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    val hdrSurf = hdrEnc.createInputSurface()
+                    val cs = if (isPq) EGL_GL_COLORSPACE_BT2020_PQ_EXT else EGL_GL_COLORSPACE_BT2020_HLG_EXT
+                    val hdrEgl = EglHelper(hdrSurf, want10Bit = true, hdrColorSpace = cs)
+                    hdrEnc.start()
+                    enc = hdrEnc
+                    encInputSurface = hdrSurf
+                    egl = hdrEgl
+                } catch (hdrEx: Throwable) {
+                    Log.w(TAG, "10-bit HDR EGL/HEVC açılamadı, orijinal 10-bit HDR kayıpsız korunuyor", hdrEx)
+                    try { enc?.release() } catch (_: Exception) {}
+                    try { egl?.release() } catch (_: Exception) {}
+                    return VideoEnhanceResult.SkippedHdr10Bit
+                }
+            } else {
+                enc = try {
+                    val c = MediaCodec.createEncoderByType(encMime)
+                    c.configure(buildEncoderFormat(encMime, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    c
+                } catch (_: Exception) {
+                    val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    c.configure(buildEncoderFormat(MediaFormat.MIMETYPE_VIDEO_AVC, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    c
+                }
+                encInputSurface = enc.createInputSurface()
+                enc.start()
+                egl = EglHelper(encInputSurface, want10Bit = false, hdrColorSpace = 0)
+            }
+
+            encoder = enc
             eglState = egl
             egl.makeCurrent()
 
-            val shader = ShaderProgram(width, height, directives.clamped())
-            val outSurf = OutputSurfaceHelper(shader.textureId)
+            val shader = ShaderProgram(width, height, directives.clamped(), isHdr10)
+            val surfThread = HandlerThread("ProVidSurfTexCb").apply { start() }
+            cbThread = surfThread
+            val outSurf = OutputSurfaceHelper(shader.textureId, Handler(surfThread.looper))
             frameSync = outSurf
 
-            val decMime = vFmt.getString(MediaFormat.KEY_MIME) ?: return VideoEnhanceResult.Failed("MIME yok")
             val dec = MediaCodec.createDecoderByType(decMime)
             decoder = dec
             dec.configure(vFmt, outSurf.surface, null, 0)
@@ -286,7 +387,6 @@ object ProVideoGpuEnhancer {
                     }
                 }
 
-                // Drain encoder
                 while (true) {
                     val encIdx = enc.dequeueOutputBuffer(encInfo, if (decodeDone) 10_000L else 0L)
                     if (encIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
@@ -319,7 +419,6 @@ object ProVideoGpuEnhancer {
                 }
             }
 
-            // Ses kanalını kayıpsız aktar
             if (muxerStarted && audioTrack >= 0 && muxAudioTrack >= 0) {
                 extractor.unselectTrack(videoTrack)
                 extractor.selectTrack(audioTrack)
@@ -332,8 +431,13 @@ object ProVideoGpuEnhancer {
                     if (sz < 0) break
                     aInfo.offset = 0
                     aInfo.size = sz
-                    aInfo.presentationTimeUs = extractor.sampleTime
-                    aInfo.flags = extractor.sampleFlags
+                    aInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                    val sFlags = extractor.sampleFlags
+                    aInfo.flags = if ((sFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
                     mx.writeSampleData(muxAudioTrack, aBuf, aInfo)
                     extractor.advance()
                 }
@@ -344,7 +448,7 @@ object ProVideoGpuEnhancer {
             muxer = null
 
             if (outFile.exists() && outFile.length() > 16_384L) {
-                return VideoEnhanceResult.Success(outFile)
+                return VideoEnhanceResult.Success(outFile, isHdr10)
             }
             outFile.delete()
             return VideoEnhanceResult.Failed("Çıktı boş")
@@ -359,10 +463,11 @@ object ProVideoGpuEnhancer {
             try { frameSync?.release() } catch (_: Exception) {}
             try { eglState?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+            try { cbThread?.quitSafely() } catch (_: Exception) {}
         }
     }
 
-    private class OutputSurfaceHelper(textureId: Int) : SurfaceTexture.OnFrameAvailableListener {
+    private class OutputSurfaceHelper(textureId: Int, handler: Handler) : SurfaceTexture.OnFrameAvailableListener {
         val surfaceTexture = SurfaceTexture(textureId)
         val surface = Surface(surfaceTexture)
         private val lock = ReentrantLock()
@@ -370,7 +475,7 @@ object ProVideoGpuEnhancer {
         private var frameAvailable = false
 
         init {
-            surfaceTexture.setOnFrameAvailableListener(this)
+            surfaceTexture.setOnFrameAvailableListener(this, handler)
         }
 
         override fun onFrameAvailable(st: SurfaceTexture?) {
@@ -399,7 +504,11 @@ object ProVideoGpuEnhancer {
         }
     }
 
-    private class EglHelper(surface: Surface) {
+    private class EglHelper(
+        surface: Surface,
+        want10Bit: Boolean,
+        hdrColorSpace: Int
+    ) {
         private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var context: EGLContext = EGL14.EGL_NO_CONTEXT
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -407,21 +516,87 @@ object ProVideoGpuEnhancer {
         init {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             val vers = IntArray(2)
-            EGL14.eglInitialize(display, vers, 0, vers, 1)
-            val attribs = intArrayOf(
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                0x3142, 1, // EGL_RECORDABLE_ANDROID
-                EGL14.EGL_NONE
-            )
+            if (!EGL14.eglInitialize(display, vers, 0, vers, 1)) {
+                throw IllegalStateException("eglInitialize failed")
+            }
+
+            val exts = EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS) ?: ""
             val configs = arrayOfNulls<EGLConfig>(1)
             val num = IntArray(1)
-            EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, num, 0)
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            var esVersion = 2
+
+            if (want10Bit) {
+                val hasCs = exts.contains("EGL_KHR_gl_colorspace") &&
+                    ((hdrColorSpace == EGL_GL_COLORSPACE_BT2020_HLG_EXT && exts.contains("EGL_EXT_gl_colorspace_bt2020_hlg")) ||
+                        (hdrColorSpace == EGL_GL_COLORSPACE_BT2020_PQ_EXT && exts.contains("EGL_EXT_gl_colorspace_bt2020_pq")))
+                if (!hasCs) {
+                    release()
+                    throw UnsupportedOperationException("HDR10 EGL colorspace extension unavailable")
+                }
+
+                // 1) Try 10-10-10-2 fixed point
+                val attribs10 = intArrayOf(
+                    EGL14.EGL_RED_SIZE, 10,
+                    EGL14.EGL_GREEN_SIZE, 10,
+                    EGL14.EGL_BLUE_SIZE, 10,
+                    EGL14.EGL_ALPHA_SIZE, 2,
+                    EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                    EGL_RECORDABLE_ANDROID, 1,
+                    EGL14.EGL_NONE
+                )
+                var chosen = EGL14.eglChooseConfig(display, attribs10, 0, configs, 0, 1, num, 0) && num[0] > 0 && configs[0] != null
+                if (!chosen && exts.contains("EGL_EXT_pixel_format_float")) {
+                    val attribsFp16 = intArrayOf(
+                        EGL14.EGL_RED_SIZE, 16,
+                        EGL14.EGL_GREEN_SIZE, 16,
+                        EGL14.EGL_BLUE_SIZE, 16,
+                        EGL14.EGL_ALPHA_SIZE, 16,
+                        EGL_COLOR_COMPONENT_TYPE_EXT, EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT,
+                        EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                        EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                        EGL_RECORDABLE_ANDROID, 1,
+                        EGL14.EGL_NONE
+                    )
+                    chosen = EGL14.eglChooseConfig(display, attribsFp16, 0, configs, 0, 1, num, 0) && num[0] > 0 && configs[0] != null
+                }
+                if (!chosen) {
+                    release()
+                    throw UnsupportedOperationException("10-bit/FP16 EGLConfig unavailable")
+                }
+                esVersion = 3
+            } else {
+                val attribs8 = intArrayOf(
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL_RECORDABLE_ANDROID, 1,
+                    EGL14.EGL_NONE
+                )
+                if (!EGL14.eglChooseConfig(display, attribs8, 0, configs, 0, 1, num, 0) || num[0] <= 0 || configs[0] == null) {
+                    release()
+                    throw IllegalStateException("8-bit EGLConfig failed")
+                }
+            }
+
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, esVersion, EGL14.EGL_NONE)
             context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            eglSurface = EGL14.eglCreateWindowSurface(display, configs[0], surface, intArrayOf(EGL14.EGL_NONE), 0)
+            if (context == EGL14.EGL_NO_CONTEXT) {
+                release()
+                throw IllegalStateException("eglCreateContext failed")
+            }
+
+            val surfAttribs = if (want10Bit && hdrColorSpace != 0) {
+                intArrayOf(EGL_GL_COLORSPACE_KHR, hdrColorSpace, EGL14.EGL_NONE)
+            } else {
+                intArrayOf(EGL14.EGL_NONE)
+            }
+            eglSurface = EGL14.eglCreateWindowSurface(display, configs[0], surface, surfAttribs, 0)
+            if (eglSurface == EGL14.EGL_NO_SURFACE) {
+                release()
+                throw IllegalStateException("eglCreateWindowSurface failed")
+            }
         }
 
         fun makeCurrent() {
@@ -439,8 +614,8 @@ object ProVideoGpuEnhancer {
         fun release() {
             if (display !== EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                EGL14.eglDestroySurface(display, eglSurface)
-                EGL14.eglDestroyContext(display, context)
+                if (eglSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, eglSurface)
+                if (context !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
                 EGL14.eglReleaseThread()
                 EGL14.eglTerminate(display)
             }
@@ -453,7 +628,8 @@ object ProVideoGpuEnhancer {
     private class ShaderProgram(
         width: Int,
         height: Int,
-        private val d: GeminiAiDirectorClient.VideoGradeDirectives
+        private val d: GeminiAiDirectorClient.VideoGradeDirectives,
+        private val isHdr10: Boolean
     ) {
         val textureId: Int
         private val program: Int
@@ -468,6 +644,7 @@ object ProVideoGpuEnhancer {
         private val uClar: Int
         private val uHi: Int
         private val uSat: Int
+        private val uHdr10: Int
         private val mvpMatrix = FloatArray(16)
         private val stMatrix = FloatArray(16)
         private val texelW = 1.0f / width.coerceAtLeast(1)
@@ -505,6 +682,7 @@ object ProVideoGpuEnhancer {
             uClar = GLES20.glGetUniformLocation(program, "uClarity")
             uHi = GLES20.glGetUniformLocation(program, "uHiRolloff")
             uSat = GLES20.glGetUniformLocation(program, "uSat")
+            uHdr10 = GLES20.glGetUniformLocation(program, "uIsHdr10")
 
             val ids = IntArray(1)
             GLES20.glGenTextures(1, ids, 0)
@@ -548,6 +726,7 @@ object ProVideoGpuEnhancer {
             GLES20.glUniform1f(uClar, d.clarity)
             GLES20.glUniform1f(uHi, d.highlightRolloff)
             GLES20.glUniform1f(uSat, d.saturation)
+            GLES20.glUniform1f(uHdr10, if (isHdr10) 1.0f else 0.0f)
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             GLES20.glFinish()

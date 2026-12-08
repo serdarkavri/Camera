@@ -664,7 +664,17 @@ pub fn enhance_pro_clarity_in_place(
     }
 
     let s2l = srgb_to_linear_lut();
-    let l2s = linear_to_srgb_lut();
+
+    #[inline(always)]
+    fn lin_to_srgb_255(v: f32) -> f32 {
+        let vc = v.clamp(0.0, 1.0);
+        let s = if vc <= 0.0031308 {
+            vc * 12.92
+        } else {
+            1.055 * vc.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).clamp(0.0, 255.0)
+    }
 
     get_isp_pool().install(|| {
         // 1. 1/8 ölçekte hızlı sahne istatistikleri: Siyah tabanı (p01) + Sıcak iç mekan AWB tahmini + Yerel aydınlatma
@@ -1359,12 +1369,12 @@ pub fn adaptive_multiscale_denoise_in_place(
         let mean_luma = if global_y_cnt > 0 { (global_y_sum / global_y_cnt as f64) as f32 } else { 128.0 };
 
         let needs_front_luma = is_front
-            && (mid_iy_p25 >= 0.48
-                || (mean_luma < 88.0 && mid_iy_p25 >= 0.36)
-                || iy_p10 >= 0.62);
+            && (mid_iy_p25 >= 1.35
+                || (mean_luma < 65.0 && mid_iy_p25 >= 0.95)
+                || iy_p10 >= 1.55);
 
         let needs_chroma = if is_front {
-            needs_front_luma || ic_p10 >= 0.045
+            needs_front_luma || ic_p10 >= 0.145 || (mean_luma < 60.0 && ic_p10 >= 0.085)
         } else {
             ic_p10 >= 0.140 || (mean_luma < 52.0 && ic_p10 >= 0.085)
         };
@@ -1493,15 +1503,15 @@ pub fn adaptive_multiscale_denoise_in_place(
         //          - Göz, kaş, kirpik, dudak, sakal ve fermuar kenarlarını sıkı sigma ile korur;
         //          - Yanak, alın, koyu ceket ve arka duvardaki 1px–4px ISO kumlanmasını temizler!
         if needs_front_luma {
-            let sev = ((mid_iy_p25 - 0.34) / 0.55).clamp(0.35, 1.0);
+            let sev = ((mid_iy_p25 - 0.95) / 1.15).clamp(0.25, 0.72);
             let mut y_next = vec![0.0f32; pixels];
 
             for (pass_idx, &step) in [1isize, 2isize].iter().enumerate() {
-                let decay = if pass_idx == 0 { 1.00f32 } else { 0.82f32 };
+                let decay = if pass_idx == 0 { 1.00f32 } else { 0.75f32 };
                 let max_blend = if pass_idx == 0 {
-                    0.56 + 0.22 * sev
+                    0.34 + 0.14 * sev
                 } else {
-                    0.42 + 0.20 * sev
+                    0.24 + 0.12 * sev
                 };
 
                 y_next.par_chunks_mut(width).enumerate().for_each(|(y, dst_row)| {
@@ -1516,12 +1526,12 @@ pub fn adaptive_multiscale_denoise_in_place(
                         let d_cr = (crc - 22.0) / 20.0;
                         let skin_w = fast_exp_neg((d_cb * d_cb + d_cr * d_cr) * 0.80).clamp(0.0, 1.0);
 
-                        let shad_w = 1.0 - smoothstep(25.0, 140.0, yc);
-                        let sigma = (12.5 + 8.5 * sev)
+                        let shad_w = 1.0 - smoothstep(25.0, 120.0, yc);
+                        let sigma = (7.2 + 5.2 * sev)
                             * decay
-                            * (1.0 + 0.38 * shad_w)
-                            * (1.0 - 0.34 * skin_w);
-                        let inv_2s2 = 1.0 / (2.0 * sigma * sigma).max(24.0);
+                            * (1.0 + 0.28 * shad_w)
+                            * (1.0 - 0.36 * skin_w);
+                        let inv_2s2 = 1.0 / (2.0 * sigma * sigma).max(16.0);
 
                         let mut wsum = 1.0f32;
                         let mut acc = yc;
@@ -1540,7 +1550,7 @@ pub fn adaptive_multiscale_denoise_in_place(
                         }
 
                         let filt = acc / wsum;
-                        let blend = (max_blend * (0.85 + 0.25 * shad_w - 0.28 * skin_w)).clamp(0.32, 0.84);
+                        let blend = (max_blend * (0.85 + 0.20 * shad_w - 0.32 * skin_w)).clamp(0.18, 0.48);
                         dst_row[x] = yc * (1.0 - blend) + filt * blend;
                     }
                 });
@@ -1756,7 +1766,17 @@ pub fn enhance_true_detail_natural_skin_in_place(
     }
 
     let s2l = srgb_to_linear_lut();
-    let l2s = linear_to_srgb_lut();
+
+    #[inline(always)]
+    fn lin_to_srgb_255(v: f32) -> f32 {
+        let vc = v.clamp(0.0, 1.0);
+        let s = if vc <= 0.0031308 {
+            vc * 12.92
+        } else {
+            1.055 * vc.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).clamp(0.0, 255.0)
+    }
 
     get_isp_pool().install(|| {
         // 1. 1/8 ölçekli sahne istatistikleri: 1.5 persentil siyah pusu + yerel aydınlatma haritası
@@ -2006,7 +2026,17 @@ pub fn enhance_pro_master_in_place(
     let ch_clean = chroma_clean.clamp(0.0, 0.90);
 
     let s2l = srgb_to_linear_lut();
-    let l2s = linear_to_srgb_lut();
+
+    #[inline(always)]
+    fn lin_to_srgb_255(v: f32) -> f32 {
+        let vc = v.clamp(0.0, 1.0);
+        let s = if vc <= 0.0031308 {
+            vc * 12.92
+        } else {
+            1.055 * vc.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).clamp(0.0, 255.0)
+    }
 
     get_isp_pool().install(|| {
         // 1. 1/8 ölçekli yerel aydınlatma haritası
@@ -2107,9 +2137,10 @@ pub fn enhance_pro_master_in_place(
                         mb = mb * (1.0 - desat) + ym * desat;
                     }
 
-                    let sr = lin_to_srgb_u8(mr, l2s) as f32;
-                    let sg = lin_to_srgb_u8(mg, l2s) as f32;
-                    let sb = lin_to_srgb_u8(mb, l2s) as f32;
+                    // Sürekli f32 sRGB dönüşümü (dekonvolüsyon öncesi 8-bit nicemleme / piksel kırılması %0!)
+                    let sr = lin_to_srgb_255(mr);
+                    let sg = lin_to_srgb_255(mg);
+                    let sb = lin_to_srgb_255(mb);
 
                     let yc = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
                     y_row[x] = yc;
@@ -2165,10 +2196,26 @@ pub fn enhance_pro_master_in_place(
             block_sigmas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             block_sigmas[((block_sigmas.len() as f32 * 0.15) as usize).min(block_sigmas.len() - 1)]
         };
-        let g1_lo = (1.15 * res_sigma).clamp(0.65, 2.80);
-        let g1_hi = (2.60 * res_sigma).clamp(1.65, 5.40);
-        let g2_lo = (1.30 * res_sigma).clamp(0.85, 3.20);
-        let g2_hi = (2.90 * res_sigma).clamp(2.00, 6.00);
+        let g1_lo = if is_front {
+            (1.95 * res_sigma).clamp(1.65, 4.20)
+        } else {
+            (1.25 * res_sigma).clamp(0.75, 2.80)
+        };
+        let g1_hi = if is_front {
+            (3.80 * res_sigma).clamp(3.20, 7.20)
+        } else {
+            (2.70 * res_sigma).clamp(1.80, 5.40)
+        };
+        let g2_lo = if is_front {
+            (1.70 * res_sigma).clamp(1.40, 3.80)
+        } else {
+            (1.30 * res_sigma).clamp(0.85, 3.20)
+        };
+        let g2_hi = if is_front {
+            (3.40 * res_sigma).clamp(2.80, 6.80)
+        } else {
+            (2.90 * res_sigma).clamp(2.00, 6.00)
+        };
 
         rgba.par_chunks_mut(width * 4).enumerate().for_each(|(y, out_row)| {
             let r_off = y * width;
@@ -2209,16 +2256,25 @@ pub fn enhance_pro_master_in_place(
                         let g1 = smoothstep(g1_lo, g1_hi, d1.abs()) * (1.0 - smoothstep(26.0, 42.0, d1.abs()));
                         let g2 = smoothstep(g2_lo, g2_hi, d2.abs()) * (1.0 - smoothstep(28.0, 46.0, d2.abs()));
                         let l_gate = smoothstep(10.0, 28.0, yc) * (1.0 - smoothstep(230.0, 248.0, yc));
-                        let skin_damp = 1.0 - 0.52 * skin_w;
+                        let skin_damp = if is_front { 1.0 - 0.78 * skin_w } else { 1.0 - 0.55 * skin_w };
+                        let deconv_eff = if is_front { deconv.min(0.46) } else { deconv };
+                        let (k1, k2, max_b) = if is_front {
+                            (0.46f32, 0.36f32, 8.0f32)
+                        } else {
+                            (0.84f32, 0.45f32, 14.5f32)
+                        };
 
-                        let boost = ((d1 * 0.92 * g1 + d2 * 0.48 * g2) * deconv * l_gate * skin_damp)
-                            .clamp(-15.5, 15.5);
+                        let boost = ((d1 * k1 * g1 + d2 * k2 * g2) * deconv_eff * l_gate * skin_damp)
+                            .clamp(-max_b, max_b);
                         yf = (yc + boost).clamp(0.0, 255.0);
                     }
 
-                    // Yalnızca koyu gölgelerde (yc < 86) kenar-korumalı 3x3 chroma temizliği
-                    if ch_clean > 0.05 && yc < 86.0 {
-                        let sh_blend = ((86.0 - yc) / 70.0).clamp(0.0, 1.0) * ch_clean * (1.0 - 0.45 * skin_w);
+                    // Gölgelerde ve yüksek-gürültülü ön kamera orta tonlarında kenar-korumalı chroma temizliği (luma 0% bulanık)
+                    let chroma_gate_hi = if is_front && res_sigma > 0.90 { 175.0 } else { 86.0 };
+                    if ch_clean > 0.05 && yc < chroma_gate_hi {
+                        let sh_t = ((chroma_gate_hi - yc) / (chroma_gate_hi - 16.0).max(20.0)).clamp(0.0, 1.0);
+                        let front_mid_damp = if yc > 86.0 { 0.52 } else { 1.0 };
+                        let sh_blend = sh_t * front_mid_damp * ch_clean * (1.0 - 0.45 * skin_w);
                         let mut wsum = 1.0f32;
                         let mut acb = cbf;
                         let mut acr = crf;
@@ -2239,14 +2295,14 @@ pub fn enhance_pro_master_in_place(
                 if clarity > 0.08 && yf > 24.0 && yf < 236.0 {
                     let chroma_mag = (cbf * cbf + crf * crf).sqrt();
                     let sat_gate = smoothstep(3.0, 10.0, chroma_mag) * (1.0 - smoothstep(42.0, 74.0, chroma_mag));
-                    let vib = 1.0 + (clarity * 0.34).min(0.085) * sat_gate * (1.0 - 0.80 * skin_w);
+                    let vib = 1.0 + (clarity * 0.30).min(0.08) * sat_gate * (1.0 - 0.80 * skin_w);
                     cbf *= vib;
                     crf *= vib;
                 }
 
-                let fr = (yf + 1.5748 * crf).clamp(0.0, 255.0) as u8;
-                let fb = (yf + 1.8556 * cbf).clamp(0.0, 255.0) as u8;
-                let fg = ((yf - 0.2126 * fr as f32 - 0.0722 * fb as f32) / 0.7152).clamp(0.0, 255.0) as u8;
+                let fr = (yf + 1.5748 * crf).round().clamp(0.0, 255.0) as u8;
+                let fb = (yf + 1.8556 * cbf).round().clamp(0.0, 255.0) as u8;
+                let fg = (yf - 0.18733 * cbf - 0.46812 * crf).round().clamp(0.0, 255.0) as u8;
 
                 out_row[x * 4] = fr;
                 out_row[x * 4 + 1] = fg;

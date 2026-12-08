@@ -756,6 +756,12 @@ object GeminiAiDirectorClient {
         return try {
             val b64 = bitmapToBase64Jpeg(previewBmp, 512)
             val ctxHint = "camera=${if (isFront) "front_selfie" else "rear"}, night=$isNight, portrait=$isPortrait"
+            val modeGuidance = when {
+                isPortrait -> "This is a Portrait bokeh photo: keep deconvStrength subtle (0.18..0.34) so out-of-focus bokeh background stays creamy and smooth."
+                isFront -> "This is a Front Selfie photo: keep skin texture natural and clean, avoid aggressive high-frequency sharpening (deconvStrength <= 0.44), neutralize harsh indoor color casts."
+                isNight -> "This is a Night Sight photo: keep shadows clean with balanced microClarity (0.10..0.18) and tame bright lamp highlights."
+                else -> "Keep skin tones natural; neutralize green window casts; increase deconvStrength when fine text/textures look soft."
+            }
             val prompt = """
 You are a computational photography ISP engineer tuning a native Rust ISP on Galaxy S25 Ultra ($ctxHint).
 Analyze this preview photo for softness/blur, white balance cast (e.g. green window tint or magenta shadows), shadow crush, and highlight clipping.
@@ -772,7 +778,7 @@ Return ONLY a strict JSON object with numeric tuning fields within these safe ra
   "chromaClean": 0.20..0.85,
   "note": "short 2-3 word Turkish summary"
 }
-Keep skin tones natural; neutralize green window casts; increase deconvStrength when fine text/textures look soft.
+$modeGuidance
             """.trimIndent()
 
             val parts = JSONArray()
