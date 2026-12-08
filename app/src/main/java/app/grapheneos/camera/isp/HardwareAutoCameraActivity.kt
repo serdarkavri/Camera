@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz39"
+        private const val TAG = "M3eHardwareFaz40"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1593,7 +1593,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
-            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Pro Clarity Night"
+            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Clean Night HDR+"
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
