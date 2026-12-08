@@ -20,8 +20,16 @@ import java.net.URL
  */
 object GeminiAiDirectorClient {
     private const val TAG = "GeminiAiDirectorFaz34"
-    private const val ENDPOINT =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    val RECOMMENDED_MODELS: List<Pair<String, String>> = listOf(
+        "gemini-2.5-flash" to "2.5 Flash (Hızlı & Dengeli)",
+        "gemini-2.5-pro" to "2.5 Pro (Derin Analiz)",
+        "gemini-2.5-flash-lite" to "2.5 Flash-Lite (Ultra Hızlı)"
+    )
+
+    private fun buildEndpoint(model: String): String {
+        val clean = model.trim().removePrefix("models/").ifEmpty { "gemini-2.5-flash" }
+        return "https://generativelanguage.googleapis.com/v1beta/models/$clean:generateContent"
+    }
 
     data class PhotoIspDirectives(
         val wbR: Float,
@@ -122,10 +130,10 @@ object GeminiAiDirectorClient {
         }
     }
 
-    private fun postJson(apiKey: String, body: JSONObject, timeoutMs: Int = 9000): Pair<Int, String> {
+    private fun postJson(apiKey: String, model: String, body: JSONObject, timeoutMs: Int = 9000): Pair<Int, String> {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
+            conn = (URL(buildEndpoint(model)).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
@@ -151,7 +159,7 @@ object GeminiAiDirectorClient {
         }
     }
 
-    fun testApiKey(apiKey: String): Pair<Boolean, String> {
+    fun testApiKey(apiKey: String, model: String = "gemini-2.5-flash"): Pair<Boolean, String> {
         val trimmed = apiKey.trim()
         if (trimmed.length < 16) return false to "Geçersiz anahtar formatı"
         val req = JSONObject().apply {
@@ -163,7 +171,7 @@ object GeminiAiDirectorClient {
                 put("temperature", 0.0)
             })
         }
-        val (code, resp) = postJson(trimmed, req, 7000)
+        val (code, resp) = postJson(trimmed, model, req, 8500)
         return when {
             code in 200..299 -> true to "Gemini API Bağlantısı Başarılı"
             code == 400 || code == 403 -> false to "API Anahtarı geçersiz veya yetkisiz (HTTP $code)"
@@ -211,6 +219,7 @@ object GeminiAiDirectorClient {
 
     fun analyzePhotoForIspDirectives(
         apiKey: String,
+        model: String,
         previewBmp: Bitmap,
         isFront: Boolean,
         isNight: Boolean,
@@ -255,7 +264,7 @@ Keep skin tones natural; neutralize green window casts; increase deconvStrength 
                 })
             }
 
-            val (code, resp) = postJson(apiKey, body, 9000)
+            val (code, resp) = postJson(apiKey, model, body, 10500)
             if (code !in 200..299) {
                 Log.w(TAG, "Gemini photo analysis HTTP $code")
                 return null
@@ -283,6 +292,7 @@ Keep skin tones natural; neutralize green window casts; increase deconvStrength 
 
     fun analyzeVideoKeyframesForGrade(
         apiKey: String,
+        model: String,
         keyframes: List<Bitmap>,
         isFront: Boolean
     ): VideoGradeDirectives? {
@@ -322,7 +332,7 @@ Return ONLY a strict JSON object with numeric fields in these safe ranges:
                 })
             }
 
-            val (code, resp) = postJson(apiKey, body, 9000)
+            val (code, resp) = postJson(apiKey, model, body, 10500)
             if (code !in 200..299) {
                 Log.w(TAG, "Gemini video analysis HTTP $code")
                 return null

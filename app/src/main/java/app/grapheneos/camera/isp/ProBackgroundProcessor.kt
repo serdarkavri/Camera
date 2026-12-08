@@ -98,6 +98,8 @@ object ProBackgroundProcessor {
         val appCtx = context.applicationContext
         val useAi = settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()
         val apiKey = if (useAi) settings.getGeminiApiKey() else ""
+        val modelId = settings.geminiModel
+        val modelId = settings.geminiModel
         val jpegQ = settings.jpegQuality.coerceIn(95, 99)
 
         pendingCount.incrementAndGet()
@@ -151,6 +153,7 @@ object ProBackgroundProcessor {
                 val aiDirectives = if (useAi && apiKey.isNotEmpty()) {
                     GeminiAiDirectorClient.analyzePhotoForIspDirectives(
                         apiKey = apiKey,
+                        model = modelId,
                         previewBmp = bmp,
                         isFront = isFront,
                         isNight = isNight,
@@ -263,6 +266,8 @@ object ProBackgroundProcessor {
         val appCtx = context.applicationContext
         val useAi = settings.geminiAiEnhanceEnabled && settings.hasGeminiApiKey()
         val apiKey = if (useAi) settings.getGeminiApiKey() else ""
+        val modelId = settings.geminiModel
+        val modelId = settings.geminiModel
 
         pendingCount.incrementAndGet()
         bgExecutor.execute {
@@ -293,7 +298,7 @@ object ProBackgroundProcessor {
                 }
 
                 val aiGrade = if (useAi && keyframes.isNotEmpty()) {
-                    GeminiAiDirectorClient.analyzeVideoKeyframesForGrade(apiKey, keyframes, isFront)
+                    GeminiAiDirectorClient.analyzeVideoKeyframesForGrade(apiKey, modelId, keyframes, isFront)
                 } else {
                     null
                 }

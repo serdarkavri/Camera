@@ -485,9 +485,9 @@ object M3eSettingsSheet {
 
         val apiStatusSubtitle = TextView(activity).apply {
             text = if (settings.hasGeminiApiKey()) {
-                "Kayıtlı Anahtar: ${settings.getMaskedGeminiApiKey()} (AndroidKeyStore şifreli)"
+                "${settings.geminiModel} • ${settings.getMaskedGeminiApiKey()}"
             } else {
-                "Anahtar girilmedi — kapalıyken yerel Rust + GPU Pro motoru çalışır"
+                "Model: ${settings.geminiModel} • Anahtar girilmedi (yerel Rust + GPU aktif)"
             }
             textSize = 10.8f
             setTextColor(if (settings.hasGeminiApiKey()) M3eTheme.STABILITY_GOOD else M3eTheme.TEXT_MUTED)
@@ -499,6 +499,56 @@ object M3eSettingsSheet {
                 orientation = LinearLayout.VERTICAL
                 setPadding(pad, M3eTheme.dp(activity, 10), pad, M3eTheme.dp(activity, 6))
             }
+            val modelLabelTv = TextView(activity).apply {
+                text = "Gemini Modeli (Hazır Seçin veya Özel Yazın):"
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(M3eTheme.SWITCH_ACTIVE)
+                setPadding(0, 0, 0, M3eTheme.dp(activity, 6))
+            }
+            box.addView(modelLabelTv)
+
+            val modelInput = EditText(activity).apply {
+                hint = "gemini-2.5-flash"
+                setText(settings.geminiModel)
+                inputType = InputType.TYPE_CLASS_TEXT
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#88FFFFFF"))
+                setSingleLine(true)
+            }
+
+            val chipsRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, M3eTheme.dp(activity, 6), 0, M3eTheme.dp(activity, 10))
+            }
+            GeminiAiDirectorClient.RECOMMENDED_MODELS.forEachIndexed { idx, (mId, mShort) ->
+                val chip = TextView(activity).apply {
+                    text = mShort.substringBefore(" (")
+                    textSize = 10.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setTextColor(M3eTheme.ON_PRIMARY_CONTAINER)
+                    background = M3eTheme.roundedRect(activity, M3eTheme.PRIMARY_CONTAINER, 12)
+                    setPadding(M3eTheme.dp(activity, 6), M3eTheme.dp(activity, 5), M3eTheme.dp(activity, 6), M3eTheme.dp(activity, 5))
+                    setOnClickListener { modelInput.setText(mId) }
+                }
+                chipsRow.addView(
+                    chip,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = M3eTheme.dp(activity, 4)
+                    }
+                )
+            }
+            box.addView(modelInput)
+            box.addView(chipsRow)
+
+            val keyLabelTv = TextView(activity).apply {
+                text = "Gemini API Anahtarı:"
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(M3eTheme.SWITCH_ACTIVE)
+                setPadding(0, 0, 0, M3eTheme.dp(activity, 4))
+            }
             val input = EditText(activity).apply {
                 hint = "AIzaSy..."
                 setText(settings.getGeminiApiKey())
@@ -508,11 +558,12 @@ object M3eSettingsSheet {
                 setSingleLine(true)
             }
             val hintTv = TextView(activity).apply {
-                text = "Anahtarınız yalnızca cihazınızda AndroidKeyStore ile şifreli saklanır. Gemini AI pikselleri uydurmaz; sahneyi analiz edip yerel Rust ISP & Video shader'ını yönlendirir."
+                text = "Anahtarınız AndroidKeyStore AES-GCM ile şifreli saklanır. Dilediğiniz Gemini model adını yazıp Test Et ile doğrulayabilirsiniz."
                 textSize = 11f
                 setTextColor(M3eTheme.TEXT_MUTED)
                 setPadding(0, M3eTheme.dp(activity, 8), 0, 0)
             }
+            box.addView(keyLabelTv)
             box.addView(input)
             box.addView(hintTv)
 
@@ -528,6 +579,8 @@ object M3eSettingsSheet {
                 }
                 .setNeutralButton("Test Et", null)
                 .setPositiveButton("Kaydet") { _, _ ->
+                    val chosenModel = modelInput.text.toString().trim().ifEmpty { "gemini-2.5-flash" }
+                    settings.geminiModel = chosenModel
                     val entered = input.text.toString().trim()
                     settings.setGeminiApiKey(entered)
                     if (settings.hasGeminiApiKey()) {
@@ -545,9 +598,10 @@ object M3eSettingsSheet {
             keyDialog.show()
             keyDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
                 val candidate = input.text.toString().trim()
-                Toast.makeText(activity, "Gemini API test ediliyor...", Toast.LENGTH_SHORT).show()
+                val testModel = modelInput.text.toString().trim().ifEmpty { "gemini-2.5-flash" }
+                Toast.makeText(activity, "$testModel test ediliyor...", Toast.LENGTH_SHORT).show()
                 Thread {
-                    val (ok, msg) = GeminiAiDirectorClient.testApiKey(candidate)
+                    val (ok, msg) = GeminiAiDirectorClient.testApiKey(candidate, testModel)
                     activity.runOnUiThread {
                         Toast.makeText(activity, if (ok) "✓ $msg" else "✕ $msg", Toast.LENGTH_LONG).show()
                     }

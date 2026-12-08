@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <privapp-permissions package="app.grapheneos.camera.dev">
+        <permission name="android.permission.SYSTEM_CAMERA"/>
+        <permission name="android.permission.CAMERA_OPEN_CLOSE_LISTENER"/>
+        <permission name="android.permission.WRITE_MEDIA_STORAGE"/>
+        <permission name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    </privapp-permissions>
+    <privapp-permissions package="app.grapheneos.camera">
+        <permission name="android.permission.SYSTEM_CAMERA"/>
+        <permission name="android.permission.CAMERA_OPEN_CLOSE_LISTENER"/>
+        <permission name="android.permission.WRITE_MEDIA_STORAGE"/>
+        <permission name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    </privapp-permissions>
+    <privapp-permissions package="app.grapheneos.camera.play">
+        <permission name="android.permission.SYSTEM_CAMERA"/>
+        <permission name="android.permission.CAMERA_OPEN_CLOSE_LISTENER"/>
+        <permission name="android.permission.WRITE_MEDIA_STORAGE"/>
+        <permission name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    </privapp-permissions>
+    <privapp-permissions package="app.grapheneos.camera.debug">
+        <permission name="android.permission.SYSTEM_CAMERA"/>
+        <permission name="android.permission.CAMERA_OPEN_CLOSE_LISTENER"/>
+        <permission name="android.permission.WRITE_MEDIA_STORAGE"/>
+        <permission name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    </privapp-permissions>
+</permissions>

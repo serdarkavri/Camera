@@ -1,0 +1,10 @@
+gradle/verification-metadata.xml
+**/ExifInterface.java
+**/CamConfig.kt
+build/
+**/build/
+target/
+**/target/
+*.apk
+*.so
+*.zip
