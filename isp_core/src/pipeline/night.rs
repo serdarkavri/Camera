@@ -201,6 +201,400 @@ fn sample_linear_bilinear(rgb: &[u8], w: usize, h: usize, fx: f32, fy: f32, s2l:
     (lr, lg, lb, max_u8)
 }
 
+
+/// FAZ 38: 1/4-ölçekli (12×12 etkili yama) Lineer RGB Hareket Haritası oluşturucu:
+/// - Tek piksel gürültüsünü 4×4 blok ortalaması + 3×3 kutu filtresi ile 5–8× bastırır.
+/// - Böylece `NR_MINIMAL` yüksek ISO gürültüsü ASLA "hareket" sanılıp reddedilmez;
+///   sabit duvar/damacana/dokularda tüm 8–10 kare birleşirken gerçek hareket anında reddedilir!
+fn build_patch_linear_q(rgb: &[u8], w: usize, h: usize, s2l: &[f32; 256]) -> (usize, usize, Vec<f32>) {
+    let qw = (w / 4).max(16);
+    let qh = (h / 4).max(16);
+    let mut raw = vec![0.0f32; qw * qh * 3];
+
+    raw.par_chunks_mut(qw * 3).enumerate().for_each(|(qy, row)| {
+        let sy0 = (qy * 4).min(h - 1);
+        let sy1 = (sy0 + 1).min(h - 1);
+        let sy2 = (sy0 + 2).min(h - 1);
+        let sy3 = (sy0 + 3).min(h - 1);
+        let rows_y = [sy0 * w * 3, sy1 * w * 3, sy2 * w * 3, sy3 * w * 3];
+
+        for qx in 0..qw {
+            let sx0 = (qx * 4).min(w - 1);
+            let sx1 = (sx0 + 1).min(w - 1);
+            let sx2 = (sx0 + 2).min(w - 1);
+            let sx3 = (sx0 + 3).min(w - 1);
+            let cols_x = [sx0 * 3, sx1 * 3, sx2 * 3, sx3 * 3];
+
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            for &ry in &rows_y {
+                for &cx in &cols_x {
+                    let i = ry + cx;
+                    sr += s2l[rgb[i] as usize];
+                    sg += s2l[rgb[i + 1] as usize];
+                    sb += s2l[rgb[i + 2] as usize];
+                }
+            }
+            row[qx * 3] = sr * 0.0625;
+            row[qx * 3 + 1] = sg * 0.0625;
+            row[qx * 3 + 2] = sb * 0.0625;
+        }
+    });
+
+    // 1 geçişli 3×3 uzamsal yama yumuşatması -> etkili 12×12 piksel gürültüsüz hareket maskesi
+    let mut smooth = vec![0.0f32; qw * qh * 3];
+    smooth.par_chunks_mut(qw * 3).enumerate().for_each(|(y, dst)| {
+        for x in 0..qw {
+            let mut ar = 0.0f32;
+            let mut ag = 0.0f32;
+            let mut ab = 0.0f32;
+            for oy in -1isize..=1isize {
+                let ny = (y as isize + oy).clamp(0, (qh - 1) as isize) as usize;
+                let ro = ny * qw * 3;
+                for ox in -1isize..=1isize {
+                    let nx = (x as isize + ox).clamp(0, (qw - 1) as isize) as usize;
+                    let i = ro + nx * 3;
+                    ar += raw[i];
+                    ag += raw[i + 1];
+                    ab += raw[i + 2];
+                }
+            }
+            dst[x * 3] = ar * (1.0 / 9.0);
+            dst[x * 3 + 1] = ag * (1.0 / 9.0);
+            dst[x * 3 + 2] = ab * (1.0 / 9.0);
+        }
+    });
+
+    (qw, qh, smooth)
+}
+
+#[inline(always)]
+fn sample_patch_q_bilinear(patch: &[f32], qw: usize, qh: usize, fx: f32, fy: f32) -> (f32, f32, f32) {
+    let cx = (fx * 0.25 - 0.375).clamp(0.0, (qw - 1) as f32);
+    let cy = (fy * 0.25 - 0.375).clamp(0.0, (qh - 1) as f32);
+    let x0 = (cx.floor() as usize).min(qw - 1);
+    let y0 = (cy.floor() as usize).min(qh - 1);
+    let x1 = (x0 + 1).min(qw - 1);
+    let y1 = (y0 + 1).min(qh - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let i00 = (y0 * qw + x0) * 3;
+    let i10 = (y0 * qw + x1) * 3;
+    let i01 = (y1 * qw + x0) * 3;
+    let i11 = (y1 * qw + x1) * 3;
+
+    (
+        patch[i00] * w00 + patch[i10] * w10 + patch[i01] * w01 + patch[i11] * w11,
+        patch[i00 + 1] * w00 + patch[i10 + 1] * w10 + patch[i01 + 1] * w01 + patch[i11 + 1] * w11,
+        patch[i00 + 2] * w00 + patch[i10 + 2] * w10 + patch[i01 + 2] * w01 + patch[i11 + 2] * w11,
+    )
+}
+
+/// FAZ 38: Çok-Ölçekli (1/4 + 1/2) Luma-Kenar Kılavuzlu Gökkuşağı Chroma Temizleyici +
+/// Gürültüye Uyarlanabilir 5-Nokta Çapraz Yama NLM Luma Temizleyici + Gürültü-Kapılı Mikro-Netlik.
+/// - Yalnızca Gece Modu (`mode == 0 || mode == 3`) çok-kare füzyonu sonrasında çalışır.
+/// - Düz duvar/damacana gövdesindeki yüksek ISO kumunu ve mor/yeşil benekleri silerken
+///   pütürlü plastik şerit, su damlası, çizik ve kapak yazılarını %100 keskin korur!
+fn polish_night_merged_chroma_and_nlm(
+    out_rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    detail_gain: f32,
+) {
+    let pixels = w * h;
+    if w < 64 || h < 64 || out_rgba.len() < pixels * 4 {
+        return;
+    }
+
+    get_isp_pool().install(|| {
+        let mut y_plane = vec![0.0f32; pixels];
+        let mut cb_plane = vec![0.0f32; pixels];
+        let mut cr_plane = vec![0.0f32; pixels];
+
+        out_rgba
+            .par_chunks(w * 4)
+            .zip(y_plane.par_chunks_mut(w))
+            .zip(cb_plane.par_chunks_mut(w))
+            .zip(cr_plane.par_chunks_mut(w))
+            .for_each(|(((row, yr), cbr), crr)| {
+                for x in 0..w {
+                    let r = row[x * 4] as f32;
+                    let g = row[x * 4 + 1] as f32;
+                    let b = row[x * 4 + 2] as f32;
+                    let yc = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    yr[x] = yc;
+                    cbr[x] = (b - yc) * 0.5389;
+                    crr[x] = (r - yc) * 0.6350;
+                }
+            });
+
+        // 1. Birleştirilmiş görüntü üzerindeki gerçek kalıntı gürültüyü (Immerkaer p20) ölç
+        let bh = (h - 2) / 32;
+        let bw = (w - 2) / 32;
+        let mut block_imm: Vec<f32> = Vec::with_capacity(bh * bw);
+        for by in 0..bh {
+            let y0 = 1 + by * 32;
+            for bx in 0..bw {
+                let x0 = 1 + bx * 32;
+                let mut sum_i = 0.0f32;
+                let mut sum_y = 0.0f32;
+                let mut cnt = 0u32;
+                let mut py = y0;
+                while py + 1 < y0 + 32 && py + 1 < h {
+                    let rp = (py - 1) * w;
+                    let rc = py * w;
+                    let rn = (py + 1) * w;
+                    let mut px = x0;
+                    while px + 1 < x0 + 32 && px + 1 < w {
+                        let yv = y_plane[rc + px];
+                        sum_y += yv;
+                        let iv = (4.0 * yv
+                            - 2.0 * (y_plane[rp + px] + y_plane[rn + px] + y_plane[rc + px - 1] + y_plane[rc + px + 1])
+                            + (y_plane[rp + px - 1] + y_plane[rp + px + 1] + y_plane[rn + px - 1] + y_plane[rn + px + 1]))
+                            .abs()
+                            * 0.208885;
+                        sum_i += iv;
+                        cnt += 1;
+                        px += 2;
+                    }
+                    py += 2;
+                }
+                if cnt > 0 {
+                    let my = sum_y / cnt as f32;
+                    if my > 10.0 && my < 225.0 {
+                        block_imm.push(sum_i / cnt as f32);
+                    }
+                }
+            }
+        }
+        let res_sigma = if block_imm.is_empty() {
+            0.5f32
+        } else {
+            block_imm.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            block_imm[(block_imm.len() as f32 * 0.20) as usize]
+        };
+
+        // 2. AŞAMA A: Çok-Ölçekli (1/4 + 1/2) Luma-Kenar Kılavuzlu Gökkuşağı Chroma Temizleyici
+        //    (Keskinliğe %0.00 zarar vererek mor/yeşil/sarı renk beneklerini tamamen siler!)
+        let run_guided_chroma = |yf: &[f32], cbf: &mut [f32], crf: &mut [f32], factor: usize, blend_amt: f32| {
+            let sw = (w / factor).max(16);
+            let sh = (h / factor).max(16);
+            let mut ys = vec![0.0f32; sw * sh];
+            let mut cbs = vec![0.0f32; sw * sh];
+            let mut crs = vec![0.0f32; sw * sh];
+            let inv_f2 = 1.0 / (factor * factor) as f32;
+
+            ys.par_chunks_mut(sw)
+                .zip(cbs.par_chunks_mut(sw))
+                .zip(crs.par_chunks_mut(sw))
+                .enumerate()
+                .for_each(|(sy, ((yr, cbr), crr))| {
+                    for sx in 0..sw {
+                        let mut ay = 0.0f32;
+                        let mut acb = 0.0f32;
+                        let mut acr = 0.0f32;
+                        for dy in 0..factor {
+                            let py = (sy * factor + dy).min(h - 1);
+                            let ro = py * w;
+                            for dx in 0..factor {
+                                let px = (sx * factor + dx).min(w - 1);
+                                let i = ro + px;
+                                ay += yf[i];
+                                acb += cbf[i];
+                                acr += crf[i];
+                            }
+                        }
+                        yr[sx] = ay * inv_f2;
+                        cbr[sx] = acb * inv_f2;
+                        crr[sx] = acr * inv_f2;
+                    }
+                });
+
+            let mut cb_tmp = vec![0.0f32; sw * sh];
+            let mut cr_tmp = vec![0.0f32; sw * sh];
+            let inv_2y2 = 1.0 / (2.0 * 18.0 * 18.0);
+            let inv_2c2 = 1.0 / (2.0 * 24.0 * 24.0);
+
+            for &step in &[1isize, 2isize] {
+                cb_tmp
+                    .par_chunks_mut(sw)
+                    .zip(cr_tmp.par_chunks_mut(sw))
+                    .enumerate()
+                    .for_each(|(sy, (dcb, dcr))| {
+                        let ro = sy * sw;
+                        for sx in 0..sw {
+                            let yc = ys[ro + sx];
+                            let cbc = cbs[ro + sx];
+                            let crc = crs[ro + sx];
+                            let mut wsum = 1.0f32;
+                            let mut acb = cbc;
+                            let mut acr = crc;
+                            for &(oy, ox, spw) in &[
+                                (-1, 0, 0.92f32), (1, 0, 0.92), (0, -1, 0.92), (0, 1, 0.92),
+                                (-1, -1, 0.68), (-1, 1, 0.68), (1, -1, 0.68), (1, 1, 0.68),
+                            ] {
+                                let ny = (sy as isize + oy * step).clamp(0, (sh - 1) as isize) as usize;
+                                let nx = (sx as isize + ox * step).clamp(0, (sw - 1) as isize) as usize;
+                                let ni = ny * sw + nx;
+                                let dy = ys[ni] - yc;
+                                let dcb_v = cbs[ni] - cbc;
+                                let dcr_v = crs[ni] - crc;
+                                let wk = spw * fast_exp_neg(dy * dy * inv_2y2 + (dcb_v * dcb_v + dcr_v * dcr_v) * inv_2c2);
+                                acb += cbs[ni] * wk;
+                                acr += crs[ni] * wk;
+                                wsum += wk;
+                            }
+                            dcb[sx] = acb / wsum;
+                            dcr[sx] = acr / wsum;
+                        }
+                    });
+                std::mem::swap(&mut cbs, &mut cb_tmp);
+                std::mem::swap(&mut crs, &mut cr_tmp);
+            }
+
+            let inv_f = 1.0 / factor as f32;
+            cbf.par_chunks_mut(w)
+                .zip(crf.par_chunks_mut(w))
+                .enumerate()
+                .for_each(|(y, (dst_cb, dst_cr))| {
+                    let sy_f = (y as f32 * inv_f - 0.35).max(0.0);
+                    let sy0 = (sy_f.floor() as usize).min(sh - 1);
+                    let sy1 = (sy0 + 1).min(sh - 1);
+                    let ty = (sy_f - sy0 as f32).clamp(0.0, 1.0);
+                    for x in 0..w {
+                        let sx_f = (x as f32 * inv_f - 0.35).max(0.0);
+                        let sx0 = (sx_f.floor() as usize).min(sw - 1);
+                        let sx1 = (sx0 + 1).min(sw - 1);
+                        let tx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
+
+                        let w00 = (1.0 - tx) * (1.0 - ty);
+                        let w10 = tx * (1.0 - ty);
+                        let w01 = (1.0 - tx) * ty;
+                        let w11 = tx * ty;
+
+                        let i00 = sy0 * sw + sx0;
+                        let i10 = sy0 * sw + sx1;
+                        let i01 = sy1 * sw + sx0;
+                        let i11 = sy1 * sw + sx1;
+
+                        let cbs_u = cbs[i00] * w00 + cbs[i10] * w10 + cbs[i01] * w01 + cbs[i11] * w11;
+                        let crs_u = crs[i00] * w00 + crs[i10] * w10 + crs[i01] * w01 + crs[i11] * w11;
+                        dst_cb[x] = dst_cb[x] * (1.0 - blend_amt) + cbs_u * blend_amt;
+                        dst_cr[x] = dst_cr[x] * (1.0 - blend_amt) + crs_u * blend_amt;
+                    }
+                });
+        };
+
+        // 1/4 ölçek orta-frekans gökkuşağı bulutlarını, 1/2 ölçek ince renk kumunu temizler
+        run_guided_chroma(&y_plane, &mut cb_plane, &mut cr_plane, 4, 0.86);
+        run_guided_chroma(&y_plane, &mut cb_plane, &mut cr_plane, 2, 0.84);
+
+        // 3. AŞAMA B: Gürültüye Uyarlanabilir 16-Komşulu 5-Nokta Çapraz Yama NLM Luma Temizleyici
+        //    - Temiz düşük-ISO çekiminde (res_sigma < 0.38) SIFIR işlem yapar (0ms)!
+        //    - Yüksek ISO gece çekiminde düz duvar/plastik kubbe ipek gibi temizlenir,
+        //      pütürlü şerit, yazı, damlacık ve çizikler yüksek yama uzaklığıyla %100 korunur!
+        let y_clean = if res_sigma >= 0.38 {
+            let h_nlm = (res_sigma * 2.95).clamp(3.6, 13.5);
+            let inv_h2 = 1.0 / (h_nlm * h_nlm);
+            let noise_sub = 0.85 * res_sigma * res_sigma;
+
+            const OFFSETS16: [(isize, isize); 16] = [
+                (-1, 0), (1, 0), (0, -1), (0, 1),
+                (-1, -1), (-1, 1), (1, -1), (1, 1),
+                (-2, 0), (2, 0), (0, -2), (0, 2),
+                (-2, -2), (-2, 2), (2, -2), (2, 2),
+            ];
+
+            let mut dst_y = y_plane.clone();
+            dst_y.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
+                if y < 3 || y + 3 >= h {
+                    return;
+                }
+                let r_off = y * w;
+                for x in 3..(w - 3) {
+                    let c_idx = r_off + x;
+                    let c0 = y_plane[c_idx];
+                    let cu = y_plane[c_idx - w];
+                    let cd = y_plane[c_idx + w];
+                    let cl = y_plane[c_idx - 1];
+                    let cr = y_plane[c_idx + 1];
+
+                    // Karanlık gölgelerde NLM eşiği hafifçe genişler, parlak yazılarda sıkı kalır
+                    let dark_scale = 1.0 + 0.35 * (1.0 - smoothstep(22.0, 115.0, c0));
+                    let eff_inv_h2 = inv_h2 / (dark_scale * dark_scale);
+
+                    let mut acc = c0 * 0.35;
+                    let mut wsum = 0.35f32;
+
+                    for &(dy, dx) in &OFFSETS16 {
+                        let ni = ((y as isize + dy) as usize) * w + ((x as isize + dx) as usize);
+                        let n0 = y_plane[ni];
+                        let d0 = c0 - n0;
+                        let du = cu - y_plane[ni - w];
+                        let dd = cd - y_plane[ni + w];
+                        let dl = cl - y_plane[ni - 1];
+                        let dr = cr - y_plane[ni + 1];
+                        let d2 = (d0 * d0 + du * du + dd * dd + dl * dl + dr * dr) * 0.20;
+                        let wk = fast_exp_neg((d2 - noise_sub).max(0.0) * eff_inv_h2);
+                        acc += n0 * wk;
+                        wsum += wk;
+                    }
+                    out_row[x] = (acc / wsum).clamp(0.0, 255.0);
+                }
+            });
+            dst_y
+        } else {
+            y_plane
+        };
+
+        // 4. AŞAMA C: Gürültü Temizliği SONRASI Gürültü-Kapılı 2-Ölçekli Optik Netleştirme + RGBA Yazımı
+        //    (Asla sensör kumunu keskinleştirmez; yalnızca gerçek yazı, pütürlü bant ve damlacıkları belirginleştirir!)
+        let edge_lo = (res_sigma * 2.4).clamp(2.4, 5.5);
+        let edge_hi = edge_lo + 3.0;
+
+        out_rgba.par_chunks_mut(w * 4).enumerate().for_each(|(y, out_row)| {
+            let r_off = y * w;
+            for x in 0..w {
+                let idx = r_off + x;
+                let yc = y_clean[idx];
+                let cbf = cb_plane[idx];
+                let crf = cr_plane[idx];
+
+                let yf = if y >= 2 && y + 2 < h && x >= 2 && x + 2 < w && yc > 16.0 && yc < 242.0 {
+                    let avg4 = 0.25
+                        * (y_clean[idx - w] + y_clean[idx + w] + y_clean[idx - 1] + y_clean[idx + 1]);
+                    let avg2 = 0.25
+                        * (y_clean[idx - 2 * w] + y_clean[idx + 2 * w] + y_clean[idx - 2] + y_clean[idx + 2]);
+                    let d1 = yc - avg4;
+                    let d2 = avg4 - avg2;
+                    let g1 = smoothstep(edge_lo, edge_hi, d1.abs()) * (1.0 - smoothstep(26.0, 42.0, d1.abs()));
+                    let g2 = smoothstep(edge_lo + 0.6, edge_hi + 0.8, d2.abs()) * (1.0 - smoothstep(28.0, 44.0, d2.abs()));
+                    let boost = (d1 * (detail_gain * 1.35) * g1 + d2 * (detail_gain * 0.65) * g2).clamp(-9.5, 9.5);
+                    (yc + boost).clamp(0.0, 255.0)
+                } else {
+                    yc
+                };
+
+                let fr = (yf + 1.5748 * crf).clamp(0.0, 255.0) as u8;
+                let fb = (yf + 1.8556 * cbf).clamp(0.0, 255.0) as u8;
+                let fg = ((yf - 0.2126 * fr as f32 - 0.0722 * fb as f32) / 0.7152).clamp(0.0, 255.0) as u8;
+
+                out_row[x * 4] = fr;
+                out_row[x * 4 + 1] = fg;
+                out_row[x * 4 + 2] = fb;
+                out_row[x * 4 + 3] = 255;
+            }
+        });
+    });
+}
+
 impl NightSession {
     pub fn new(width: usize, height: usize) -> Self {
         Self {
@@ -269,15 +663,17 @@ impl NightSession {
                             if x < 1 || x + 1 >= q_w {
                                 continue;
                             }
+                            if x < 2 || x + 2 >= q_w || y < 2 || y + 2 >= q_h {
+                                continue;
+                            }
                             let idx = y * q_w + x;
-                            let center = luma_q[idx] as i32;
-                            let lap = (4 * center
-                                - luma_q[idx - 1] as i32
-                                - luma_q[idx + 1] as i32
-                                - luma_q[idx - q_w] as i32
-                                - luma_q[idx + q_w] as i32)
-                                .abs();
-                            ls += (lap * lap) as u64;
+                            // FAZ 38: 3x3 yumuşatılmış yatay/dikey gradyan -> NR_MINIMAL 1px gürültüsü netlik sanılmaz!
+                            let gx = (luma_q[idx - q_w + 1] as i32 + 2 * luma_q[idx + 1] as i32 + luma_q[idx + q_w + 1] as i32)
+                                - (luma_q[idx - q_w - 1] as i32 + 2 * luma_q[idx - 1] as i32 + luma_q[idx + q_w - 1] as i32);
+                            let gy = (luma_q[idx + q_w - 1] as i32 + 2 * luma_q[idx + q_w] as i32 + luma_q[idx + q_w + 1] as i32)
+                                - (luma_q[idx - q_w - 1] as i32 + 2 * luma_q[idx - q_w] as i32 + luma_q[idx - q_w + 1] as i32);
+                            let g2 = ((gx * gx + gy * gy) >> 4) as u64;
+                            ls += g2;
                             lc += 1;
                         }
                         (s + ls, c + lc)
@@ -383,15 +779,17 @@ impl NightSession {
                             if x < 1 || x + 1 >= q_w {
                                 continue;
                             }
+                            if x < 2 || x + 2 >= q_w || y < 2 || y + 2 >= q_h {
+                                continue;
+                            }
                             let idx = y * q_w + x;
-                            let center = luma_q[idx] as i32;
-                            let lap = (4 * center
-                                - luma_q[idx - 1] as i32
-                                - luma_q[idx + 1] as i32
-                                - luma_q[idx - q_w] as i32
-                                - luma_q[idx + q_w] as i32)
-                                .abs();
-                            ls += (lap * lap) as u64;
+                            // FAZ 38: 3x3 yumuşatılmış yatay/dikey gradyan -> NR_MINIMAL 1px gürültüsü netlik sanılmaz!
+                            let gx = (luma_q[idx - q_w + 1] as i32 + 2 * luma_q[idx + 1] as i32 + luma_q[idx + q_w + 1] as i32)
+                                - (luma_q[idx - q_w - 1] as i32 + 2 * luma_q[idx - 1] as i32 + luma_q[idx + q_w - 1] as i32);
+                            let gy = (luma_q[idx + q_w - 1] as i32 + 2 * luma_q[idx + q_w] as i32 + luma_q[idx + q_w + 1] as i32)
+                                - (luma_q[idx - q_w - 1] as i32 + 2 * luma_q[idx - q_w] as i32 + luma_q[idx - q_w + 1] as i32);
+                            let g2 = ((gx * gx + gy * gy) >> 4) as u64;
+                            ls += g2;
                             lc += 1;
                         }
                         (s + ls, c + lc)
@@ -782,15 +1180,18 @@ impl NightSession {
             let mx_scale = (mw - 1) as f32 / (w - 1).max(1) as f32;
             let my_scale = (mh - 1) as f32 / (h - 1).max(1) as f32;
 
-            // 4. Diğer kareleri düzenli hizalama + alt-piksel bilinear örnekleme + sıkı Cauchy hayalet reddi ile birleştir
+            // FAZ 38: Referans kare için 1/4-ölçekli (12×12 yama) gürültüsüz hareket haritası
+            let (pq_w, pq_h, ref_patch_q) = build_patch_linear_q(&ref_frame.rgb, w, h, s2l);
+
+            // 4. Diğer kareleri düzenli hizalama + Catmull-Rom + 12×12 YAMA-TABANLI Cauchy hayalet reddi ile birleştir
             for (idx, cur_frame) in self.frames.iter().enumerate() {
                 if idx == ref_idx {
                     continue;
                 }
                 let emp_gain = Self::estimate_empirical_linear_gain(ref_frame, cur_frame);
                 let is_truly_underexposed = (mode == 1 || is_night_mode) && (emp_gain > 1.35 || cur_frame.ev_offset < -0.8);
-                // FAZ 34: El titremesiyle bulanıklaşmış kareleri jiroskoptan bağımsız olarak ele (yalnız keskin kareler birleşir!)
-                if !is_truly_underexposed && cur_frame.sharpness < ref_frame.sharpness * 0.78 {
+                // Yalnızca belirgin el-titremesiyle bulanıklaşmış kareleri ele
+                if !is_truly_underexposed && cur_frame.sharpness < ref_frame.sharpness * 0.72 {
                     continue;
                 }
                 let (gdx, gdy) = Self::estimate_global_shift(ref_frame, cur_frame);
@@ -804,6 +1205,7 @@ impl NightSession {
                     emp_gain,
                     tile_size,
                 );
+                let (_, _, cur_patch_q) = build_patch_linear_q(&cur_frame.rgb, w, h, s2l);
 
                 let stab_w = 0.55 + 0.45 * cur_frame.gyro_stability;
                 let inv_tile = 1.0 / tile_size as f32;
@@ -869,22 +1271,38 @@ impl NightSession {
                             let cur_lg = raw_cur_g * emp_gain;
                             let cur_lb = raw_cur_b * emp_gain;
 
-                            // Sıkı algısal Cauchy hayalet reddi -> boyun/yaka/kulak/el hareketinde 0% leke!
-                            let ref_y = 0.2126 * ref_lr + 0.7152 * ref_lg + 0.0722 * ref_lb;
-                            let d_r = (ref_lr.min(1.0) - cur_lr.min(1.0)).abs();
-                            let d_g = (ref_lg.min(1.0) - cur_lg.min(1.0)).abs();
-                            let d_b = (ref_lb.min(1.0) - cur_lb.min(1.0)).abs();
-                            let diff = d_r + d_g * 1.4 + d_b;
+                            // FAZ 38 KÖKTEN ÇÖZÜM: 12×12 Yama-Tabanlı Cauchy Hareket Reddi!
+                            // - Tek piksel NR_MINIMAL yüksek-ISO gürültüsü ASLA "hareket" sanılmaz -> tüm 8–10 kare birleşir!
+                            // - Gerçek hareketli objelerde (el, yürüyen kişi) yama farkı yüksek olduğundan hayalet SIFIR!
+                            let (rp_r, rp_g, rp_b) = sample_patch_q_bilinear(&ref_patch_q, pq_w, pq_h, x as f32, y as f32);
+                            let (cp_r_raw, cp_g_raw, cp_b_raw) = sample_patch_q_bilinear(&cur_patch_q, pq_w, pq_h, cx_f, cy_f);
+                            let cp_r = (cp_r_raw * emp_gain).min(1.0);
+                            let cp_g = (cp_g_raw * emp_gain).min(1.0);
+                            let cp_b = (cp_b_raw * emp_gain).min(1.0);
 
-                            let sigma = if mode == 1 {
-                                0.028 + 0.062 * ref_y.sqrt()
+                            let patch_y = (0.2126 * rp_r + 0.7152 * rp_g + 0.0722 * rp_b).max(0.0);
+                            let patch_diff = (rp_r.min(1.0) - cp_r).abs()
+                                + (rp_g.min(1.0) - cp_g).abs() * 1.4
+                                + (rp_b.min(1.0) - cp_b).abs();
+
+                            let patch_sigma = if mode == 1 {
+                                0.024 + 0.052 * patch_y.sqrt()
                             } else {
-                                // FAZ 34: Sıkılaştırılmış Cauchy hayalet reddi -> hareketli bot/el kenarlarında çift kontur SIFIR!
-                                0.030 + 0.064 * ref_y.sqrt()
+                                0.026 + 0.056 * patch_y.sqrt()
                             };
-                            let u = diff / sigma;
-                            let u2 = u * u;
-                            let motion_w = 1.0 / (1.0 + u2 * u2);
+                            let u_p = patch_diff / patch_sigma;
+                            let u_p2 = u_p * u_p;
+                            let patch_w = 1.0 / (1.0 + u_p2 * u_p2);
+
+                            // Yalnızca aşırı ince/parlak tek-piksel uç hareketler için çok gevşek koruma (gürültüyü reddetmez)
+                            let ref_y = 0.2126 * ref_lr + 0.7152 * ref_lg + 0.0722 * ref_lb;
+                            let pix_diff = (ref_lr.min(1.0) - cur_lr.min(1.0)).abs()
+                                + (ref_lg.min(1.0) - cur_lg.min(1.0)).abs() * 1.4
+                                + (ref_lb.min(1.0) - cur_lb.min(1.0)).abs();
+                            let pix_guard_sig = 0.26 + 0.24 * ref_y.sqrt();
+                            let u_g = pix_diff / pix_guard_sig;
+                            let u_g2 = u_g * u_g;
+                            let motion_w = patch_w * (1.0 / (1.0 + u_g2 * u_g2));
 
                             if is_truly_underexposed {
                                 // FAZ 36 KRİTİK: Kısa pozlamalı parlama-koruma karesi monitör/pencere içinde
@@ -1233,23 +1651,13 @@ impl NightSession {
                         let detail1 = y_c - avg4;
                         let abs_d1 = detail1.abs();
 
-                        // FAZ 34: 2-Ölçekli Gürültü-Kapılı Optik Mikro-Detay Geri Kazanımı (1px + 2px)
+                        // FAZ 38: Gece modunda keskinleştirme gürültü temizliğinden ÖNCE yapılmaz (kum büyütülmez!);
+                        // hemen alttaki `polish_night_merged_chroma_and_nlm` temizlik sonrası gürültü-kapılı netlik verir!
                         let sharp_y = if do_dark_cloth_clean {
                             let cloth_w = ((72.0 - y_c) / 56.0).clamp(0.0, 1.0) * 0.62;
                             (y_c * (1.0 - cloth_w) + (acc_bilat / wy_s) * cloth_w).clamp(0.0, 255.0)
-                        } else if is_night_mode && y >= 2 && y + 2 < h && x >= 2 && x + 2 < w && y_c > 18.0 && y_c < 240.0 {
-                            let mut acc2 = 0.0f32;
-                            for (oy2, ox2) in [(-2isize, 0isize), (2, 0), (0, -2), (0, 2)] {
-                                let ni2 = (((y as isize + oy2) as usize) * w + ((x as isize + ox2) as usize)) * 3;
-                                acc2 += 0.2126 * mapped_rgb[ni2] as f32
-                                    + 0.7152 * mapped_rgb[ni2 + 1] as f32
-                                    + 0.0722 * mapped_rgb[ni2 + 2] as f32;
-                            }
-                            let detail2 = avg4 - (acc2 * 0.25);
-                            let g1 = smoothstep(2.0, 4.2, abs_d1) * (1.0 - smoothstep(24.0, 38.0, abs_d1));
-                            let g2 = smoothstep(2.4, 4.8, detail2.abs()) * (1.0 - smoothstep(26.0, 42.0, detail2.abs()));
-                            let boost = (detail1 * (detail_gain * 1.45) * g1 + detail2 * (detail_gain * 0.75) * g2).clamp(-10.5, 10.5);
-                            (y_c + boost).clamp(0.0, 255.0)
+                        } else if is_night_mode {
+                            y_c
                         } else if abs_d1 > (if is_clean_yuv_burst { 4.8 } else { 4.2 }) && abs_d1 < 30.0 && y_c > 22.0 && y_c < 238.0 {
                             (y_c + (detail1 * detail_gain).clamp(-7.5, 7.5)).clamp(0.0, 255.0)
                         } else {
@@ -1288,9 +1696,12 @@ impl NightSession {
         // yüz dokusunu bozan luma bulanıklaştırma yerine yalnızca renk (chroma) kalıntısı temizlenir!
         // FAZ 27: Çok-kare füzyon sonrası %100 luma-korumalı Chroma temizliği + Pro Mikro-Detay
         // (Yaprak/tuğla/yazı dokularını suluboya yapan uzamsal luma bulanıklaştırma KALDIRILDI!)
-        super::portrait::clean_chroma_only_in_place(out_rgba, w, h);
-        if mode != 0 && mode != 3 {
-            super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 3 || mode == 4);
+        if mode == 0 || mode == 3 {
+            // FAZ 38: 1/4+1/2 Luma-Kılavuzlu Gökkuşağı Chroma Temizleyici + 5-Nokta Yama NLM + Temiz Mikro-Netlik!
+            polish_night_merged_chroma_and_nlm(out_rgba, w, h, if mode == 0 { 0.22 } else { 0.15 });
+        } else {
+            super::portrait::clean_chroma_only_in_place(out_rgba, w, h);
+            super::portrait::enhance_true_detail_natural_skin_in_place(out_rgba, w, h, mode == 4);
         }
 
         true

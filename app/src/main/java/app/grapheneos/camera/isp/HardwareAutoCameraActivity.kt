@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
-        private const val TAG = "M3eHardwareFaz37"
+        private const val TAG = "M3eHardwareFaz38"
         private const val REQ_PERMS = 5001
         const val EXTRA_INITIAL_MODE = "extra_initial_mode"
     }
@@ -1593,7 +1593,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                 }
             photoSubMode == PhotoSubMode.NIGHT && lensFacing == CameraSelector.LENS_FACING_FRONT ->
                 "Selfie Gece • ${selfieIllumMode.label}"
-            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 10-Kare NR:MIN Night Sight"
+            photoSubMode == PhotoSubMode.NIGHT -> "Gece • 8-Kare Patch-NLM Night Sight"
             settings.halEngineMode == 1 -> "${photoSubMode.label} • Hızlı ProVisual HAL"
             photoSubMode == PhotoSubMode.HDR -> "HDR+ • Doğal 2-Kare Füzyon"
             photoSubMode == PhotoSubMode.PORTRAIT -> "Portre • Rust Anatomik Bokeh"
@@ -1817,7 +1817,7 @@ class HardwareAutoCameraActivity : AppCompatActivity(), SensorEventListener {
                     }
                 } else if (RustComputationalBridge.isNativeReady) {
                     // FAZ 37: Kısa enstantane (<=33ms) + 10–12 Kare NR_MINIMAL Night Sight YUV Burst!
-                    val nightFrames = if (isLowLightScene) 12 else 10
+                    val nightFrames = if (liveSceneLuma < 42f) 10 else 8
                     captureTrueYuvBurstMfnr(
                         frameCount = nightFrames,
                         rustMode = if (isFront) RustComputationalBridge.MODE_SELFIE_NIGHT else RustComputationalBridge.MODE_NIGHT_HDR,
