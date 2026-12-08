@@ -10,18 +10,18 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
 /**
- * FAZ 42: %0 Halüsinasyonlu, 0-404 Otomatik Model Keşifli Gemini AI ISP & Yerel Sahne Yönetmeni (BYOK).
- * - Harici kütüphane kullanmaz (saf `HttpURLConnection` + `org.json`).
- * - `GET /v1beta/models` üzerinden kullanıcının API anahtarında açık olan en güncel Gemini 3 / 3.8 / 4
- *   modellerini canlı keşfeder; eski/kaldırılmış model (`HTTP 404`) seçiliyse otomatik güncel modele geçer!
- * - Gemini 3 Thinking modellerinde `thought: true` parçalarını ayıklar ve yeterli token bütçesi ayırır.
- * - AI kapalıyken veya çevrimdışıyken 64x48 doğrusal sRGB sahne histogramı + gri-dünya WB sapması ölçerek
- *   gerçek sahne-uyarlamalı yerel Pro ISP direktifleri üretir.
+ * FAZ 42.1: %0 Halüsinasyonlu, Kota-Duyarlı (404 + 429 limit:0 Korumalı) Gemini AI ISP & Yerel Sahne Yönetmeni.
+ * - `GET /v1beta/models` üzerinden kullanıcının API anahtarında tanımlı modelleri canlı çeker.
+ * - Google AI Studio'da bazı `pro-preview` veya yeni önizleme modelleri katalogda görünse bile
+ *   ücretsiz/standart katmanda `HTTP 429 (limit: 0)` döndürür. Bu istemci `404`, `429` ve `503`
+ *   hatalarında durmaz; aynı ailedeki tarih damgalı kopyaları atlayarak kotası açık olan en yeni
+ *   `flash` -> `flash-lite` -> `latest` modelini otomatik bulur ve önbelleğe alır!
  */
 object GeminiAiDirectorClient {
     private const val TAG = "GeminiAiDirectorFaz42"
@@ -29,20 +29,24 @@ object GeminiAiDirectorClient {
 
     val RECOMMENDED_MODELS: List<Pair<String, String>> = listOf(
         "auto" to "Oto En Yeni (Önerilen)",
-        "gemini-3.8-flash" to "3.8 Flash (Hızlı & Güncel)",
-        "gemini-3.1-pro-preview" to "3.1 Pro (Derin Analiz)",
-        "gemini-3.5-flash-lite" to "3.5 Lite (Ultra Hızlı)"
+        "gemini-3-flash-preview" to "3 Flash (Güncel)",
+        "gemini-2.5-flash" to "2.5 Flash (Yüksek Kota)",
+        "gemini-2.5-flash-lite" to "Flash-Lite (Hızlı)"
     )
 
-    private val STATIC_MODERN_FALLBACKS: List<String> = listOf(
+    // Farklı kota havuzlarına sahip, en yeniden en yüksek ücretsiz kotalıya sıralı yedek zinciri
+    private val STATIC_DIVERSE_FALLBACKS: List<String> = listOf(
         "gemini-3.8-flash",
-        "gemini-3.7-flash",
         "gemini-3-flash-preview",
         "gemini-3.5-flash-lite",
-        "gemini-3.1-pro-preview",
         "gemini-flash-latest",
-        "gemini-2.5-flash-lite"
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3.1-pro-preview"
     )
+
+    private val DATE_SNAPSHOT_REGEX = Regex("-(?:\\d{2}-\\d{2}|\\d{4,}|00\\d)$")
 
     @Volatile
     private var cachedKeyHash: Int = 0
@@ -57,17 +61,26 @@ object GeminiAiDirectorClient {
     var lastResolvedModel: String = ""
         private set
 
+    // Model -> engellenme bitiş zamanı (epoch ms). limit:0 dönen modeller 30 dk, anlık 429 dönenler 45 sn atlanır.
+    private val modelCooldownUntilMs = ConcurrentHashMap<String, Long>()
+
     private fun cleanModelId(model: String): String =
         model.trim().removePrefix("models/").ifEmpty { "auto" }
 
-    private fun isLegacyDeprecatedModel(modelId: String): Boolean {
+    private fun isDeadLegacyModel(modelId: String): Boolean {
         val low = modelId.lowercase()
         return low.startsWith("gemini-1.0") ||
             low.startsWith("gemini-1.5") ||
-            low.startsWith("gemini-2.0") ||
-            low == "gemini-2.5-flash" ||
-            low == "gemini-2.5-pro" ||
-            low.startsWith("gemini-pro")
+            low == "gemini-pro" ||
+            low == "gemini-pro-vision"
+    }
+
+    private fun modelFamilySignature(modelId: String): String {
+        val low = cleanModelId(modelId).lowercase()
+            .replace(DATE_SNAPSHOT_REGEX, "")
+            .removeSuffix("-preview")
+            .removeSuffix("-latest")
+        return low
     }
 
     private fun buildGenerateEndpoint(model: String): String {
@@ -78,49 +91,52 @@ object GeminiAiDirectorClient {
     private fun scoreVisionModel(id: String, preferPro: Boolean = false): Int {
         val low = id.lowercase()
         if (!low.startsWith("gemini-")) return -1
-        // Exclude non-standard / non-vision-JSON endpoints
         val blockedTokens = listOf(
             "embedding", "imagen", "veo", "tts", "speech", "audio", "live",
-            "aqa", "learnlm", "robotics", "-image", "computer-use", "thinking-exp",
-            "gemini-1.0", "gemini-1.5", "gemini-2.0"
+            "aqa", "learnlm", "robotics", "-image", "computer-use", "thinking",
+            "customtools", "tuning", "-8b", "gemini-1.0", "gemini-1.5"
         )
         if (blockedTokens.any { low.contains(it) }) return -1
 
         val verRegex = Regex("^gemini-(\\d+)(?:\\.(\\d+))?")
         val m = verRegex.find(low)
         val major = m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: if (low.contains("latest")) 3 else 2
-        val minor = m?.groupValues?.getOrNull(2)?.toIntOrNull() ?: if (low.contains("latest")) 8 else 0
+        val minor = m?.groupValues?.getOrNull(2)?.toIntOrNull() ?: if (low.contains("latest")) 5 else 0
         if (major < 2) return -1
 
-        var score = major * 1000 + minor * 100
+        var score = major * 1000 + minor * 80
         val isLite = low.contains("lite")
         val isFlash = low.contains("flash") && !isLite
         val isPro = low.contains("pro")
 
+        // Pro-preview modelleri ücretsiz katmanda sıklıkla limit:0 (429) döndürdüğü için
+        // Oto modda Flash ve Flash-Lite modelleri daima Pro-preview önünde denenir!
         score += if (preferPro) {
             when {
-                isPro -> 80
-                isFlash -> 60
-                isLite -> 30
+                isPro -> 120
+                isFlash -> 80
+                isLite -> 50
                 else -> 10
             }
         } else {
             when {
-                isFlash -> 90
-                isPro -> 65
-                isLite -> 50
+                isFlash -> 260
+                isLite -> 210
+                isPro -> -120
                 else -> 10
             }
         }
-        if (!low.contains("exp")) score += 15
-        if (!low.contains("preview")) score += 8
-        if (low == "gemini-2.5-flash" || low == "gemini-2.5-pro") score -= 600
+
+        if (low.contains("exp")) score -= 250
+        if (low.contains("preview")) score -= 35
+        if (DATE_SNAPSHOT_REGEX.containsMatchIn(low)) score -= 90
+        if (low.startsWith("gemini-2.0")) score -= 400
         return score
     }
 
     /**
      * Kullanıcının API anahtarı için `GET /v1beta/models` uç noktasından `generateContent`
-     * destekleyen en yeni aktif Gemini modellerini canlı olarak listeler ve 30 dk önbelleğe alır.
+     * destekleyen güncel Gemini modellerini canlı olarak listeler ve aile bazlı tekilleştirir.
      */
     fun discoverAvailableVisionModels(
         apiKey: String,
@@ -131,8 +147,12 @@ object GeminiAiDirectorClient {
         if (trimmed.length < 16) return emptyList()
         val keyHash = trimmed.hashCode()
         val now = System.currentTimeMillis()
+        if (keyHash != cachedKeyHash) {
+            modelCooldownUntilMs.clear()
+            lastResolvedModel = ""
+        }
         if (!forceRefresh && keyHash == cachedKeyHash && cachedModels.isNotEmpty() && (now - cachedTimestampMs) < 1_800_000L) {
-            return cachedModels.sortedByDescending { scoreVisionModel(it, preferPro) }
+            return prioritizeDiverseFamilies(cachedModels.sortedByDescending { scoreVisionModel(it, preferPro) })
         }
 
         var conn: HttpURLConnection? = null
@@ -172,19 +192,38 @@ object GeminiAiDirectorClient {
                     scored.add(rawName to sc)
                 }
             }
-            val ordered = scored.sortedByDescending { it.second }.map { it.first }.distinct()
-            if (ordered.isNotEmpty()) {
+            val sortedAll = scored.sortedByDescending { it.second }.map { it.first }.distinct()
+            if (sortedAll.isNotEmpty()) {
                 cachedKeyHash = keyHash
                 cachedTimestampMs = now
-                cachedModels = ordered
+                cachedModels = sortedAll
             }
-            ordered
+            prioritizeDiverseFamilies(sortedAll)
         } catch (e: Exception) {
             Log.w(TAG, "Canlı model listesi alınamadı, statik güncel listeye geçiliyor", e)
             emptyList()
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
+    }
+
+    /**
+     * Aynı model ailesinin 5 farklı tarih snapshot'ının tüm deneme hakkını tüketmesini önler:
+     * Önce her farklı aileden en yüksek puanlı ana modeli sıraya koyar, snapshot'ları sona bırakır.
+     */
+    private fun prioritizeDiverseFamilies(models: List<String>): List<String> {
+        val primaryPerFamily = ArrayList<String>()
+        val secondarySnapshots = ArrayList<String>()
+        val seenFamilies = HashSet<String>()
+        for (m in models) {
+            val fam = modelFamilySignature(m)
+            if (seenFamilies.add(fam)) {
+                primaryPerFamily.add(m)
+            } else {
+                secondarySnapshots.add(m)
+            }
+        }
+        return primaryPerFamily + secondarySnapshots
     }
 
     data class PhotoIspDirectives(
@@ -240,10 +279,6 @@ object GeminiAiDirectorClient {
         return if (s <= 0.04045f) s / 12.92f else ((s + 0.055f) / 1.055f).pow(2.4f)
     }
 
-    /**
-     * AI kapalıyken veya çevrimdışıyken 64x48 doğrusal sRGB sahne analizi (<3 ms CPU) ile
-     * gerçek sahne-uyarlamalı yerel Pro fotoğraf parametreleri üretir.
-     */
     fun analyzeLocalPhotoSceneDirectives(
         bmp: Bitmap?,
         isFront: Boolean,
@@ -285,7 +320,6 @@ object GeminiAiDirectorClient {
                     val maxC = max(lr, max(lg, lb))
                     val minC = min(lr, min(lg, lb))
                     val sat = if (maxC > 1e-4f) (maxC - minC) / maxC else 0f
-                    // Yalnızca nötr orta tonlardan (cilt tonunu bozmadan) ortam renk sapmasını ölç
                     if (y in 0.08f..0.78f && sat < 0.20f) {
                         neutralR += lr.toDouble()
                         neutralG += lg.toDouble()
@@ -302,7 +336,6 @@ object GeminiAiDirectorClient {
             val clipRatio = clipCnt.toFloat() / lumas.size.toFloat()
             val dynSpan = (p92 - p10).coerceAtLeast(0.02f)
 
-            // Nazik %42 gri-dünya sapma düzeltmesi (pencere yeşilini / iç mekan sarılığını dengeler)
             var wbR = 1.0f
             var wbG = 1.0f
             var wbB = 1.0f
@@ -461,7 +494,7 @@ object GeminiAiDirectorClient {
         apiKey: String,
         model: String,
         body: JSONObject,
-        timeoutMs: Int = 10000
+        timeoutMs: Int = 9500
     ): Pair<Int, String> {
         var conn: HttpURLConnection? = null
         return try {
@@ -491,120 +524,179 @@ object GeminiAiDirectorClient {
         }
     }
 
-    private fun isModelNotFoundOrUnsupported(code: Int, respBody: String): Boolean {
-        if (code == 404) return true
-        if (code == 400) {
+    private fun extractApiErrorDetail(respBody: String): String {
+        return try {
+            val msg = JSONObject(respBody).optJSONObject("error")?.optString("message", "") ?: ""
+            msg.trim()
+        } catch (_: Exception) {
+            respBody.trim()
+        }
+    }
+
+    private fun shouldFallbackToAnotherModel(code: Int, respBody: String): Boolean {
+        // 404: model bulunamadı / kaldırıldı
+        // 429: modelin ücretsiz/mevcut katmanda kotası 0 ("limit: 0") veya model-bazlı RPM doldu -> diğer modele geç!
+        // 503 / 500: model sunucusu yoğun -> diğer modele geç!
+        if (code == 404 || code == 429 || code == 503 || code == 500) return true
+        if (code == 400 || code == 403) {
             val low = respBody.lowercase()
             return low.contains("not found") ||
                 low.contains("not supported") ||
                 low.contains("no longer available") ||
                 low.contains("deprecated") ||
-                low.contains("invalid model")
+                low.contains("invalid model") ||
+                low.contains("model is not") ||
+                low.contains("permission denied on resource model")
         }
         return false
     }
 
     /**
-     * Seçili model `404` / `kaldırılmış` dönerse veya `"auto"` seçiliyse `/v1beta/models` üzerinden
-     * hesaptaki en yeni aktif Gemini 3 / 3.8 / 4 modelini bulup otomatik yeniden dener.
+     * Seçili model `404` (bulunamadı), `429` (`limit: 0` veya model kotası dolu) ya da `503` dönerse
+     * DURMAZ; aynı ailedeki kopyaları atlayıp hesaptaki kotası açık en yeni aktif Gemini modeline geçer!
      */
     private fun postJsonWithAutoFallback(
         apiKey: String,
         requestedModel: String,
         body: JSONObject,
-        timeoutMs: Int = 11000
+        timeoutMs: Int = 9000,
+        ignoreCooldown: Boolean = false
     ): Triple<Int, String, String> {
         val cleanReq = cleanModelId(requestedModel)
         val preferPro = cleanReq.contains("pro")
-        val candidates = LinkedHashSet<String>()
+        val now = System.currentTimeMillis()
+        val queue = ArrayDeque<String>()
+        val queuedSet = HashSet<String>()
 
-        if (cleanReq != "auto" && !isLegacyDeprecatedModel(cleanReq)) {
-            candidates.add(cleanReq)
+        fun enqueueCandidate(m: String) {
+            val c = cleanModelId(m)
+            if (c.isEmpty() || c == "auto" || isDeadLegacyModel(c)) return
+            if (!ignoreCooldown) {
+                val until = modelCooldownUntilMs[c] ?: 0L
+                if (until > now) return
+            }
+            if (queuedSet.add(c)) {
+                queue.addLast(c)
+            }
         }
+
+        // 1) Daha önce 200 OK dönmüş doğrulanmış model varsa en başa al
         if (cleanReq == "auto" && lastResolvedModel.isNotEmpty() && cachedKeyHash == apiKey.trim().hashCode()) {
-            candidates.add(lastResolvedModel)
+            enqueueCandidate(lastResolvedModel)
+        } else if (cleanReq != "auto") {
+            enqueueCandidate(cleanReq)
         }
 
-        // İlk aday yoksa veya 404 alırsak canlı model keşfini devreye sok
-        if (candidates.isEmpty()) {
-            discoverAvailableVisionModels(apiKey, preferPro = preferPro).take(4).forEach { candidates.add(it) }
-            STATIC_MODERN_FALLBACKS.forEach { candidates.add(it) }
+        // 2) Canlı keşfedilen farklı model aileleri + zengin statik kota-dostu yedekler
+        var expandedDiscovery = false
+        if (queue.isEmpty() || cleanReq == "auto") {
+            expandedDiscovery = true
+            discoverAvailableVisionModels(apiKey, preferPro = preferPro).forEach { enqueueCandidate(it) }
+            STATIC_DIVERSE_FALLBACKS.forEach { enqueueCandidate(it) }
         }
 
-        var firstTryDone = false
         var lastCode = 404
         var lastResp = ""
-        var lastModel = cleanReq
-
-        val queue = ArrayDeque(candidates)
+        var lastModel = if (cleanReq == "auto") "gemini-3-flash-preview" else cleanReq
         val tried = HashSet<String>()
-        var expandedWithLiveDiscovery = (cleanReq == "auto" || isLegacyDeprecatedModel(cleanReq))
+        val quotaFailedFamilies = HashSet<String>()
 
-        while (queue.isNotEmpty() && tried.size < 5) {
+        while (queue.isNotEmpty() && tried.size < 10) {
             val candidate = queue.removeFirst()
+            val fam = modelFamilySignature(candidate)
+            // Aynı model ailesi zaten 429 limit:0 verdiyse aynı ailenin tarih snapshot'ıyla vakit kaybetme
+            if (quotaFailedFamilies.contains(fam) && queue.isNotEmpty()) {
+                continue
+            }
             if (!tried.add(candidate)) continue
+
             lastModel = candidate
             val (code, resp) = postJsonSingleModel(apiKey, candidate, body, timeoutMs)
             lastCode = code
             lastResp = resp
-            firstTryDone = true
 
             if (code in 200..299) {
+                modelCooldownUntilMs.remove(candidate)
                 lastResolvedModel = candidate
                 return Triple(code, resp, candidate)
             }
 
-            if (isModelNotFoundOrUnsupported(code, resp)) {
-                Log.w(TAG, "Gemini model '$candidate' HTTP $code döndürdü, güncel modele geçiliyor...")
-                if (!expandedWithLiveDiscovery) {
-                    expandedWithLiveDiscovery = true
-                    discoverAvailableVisionModels(apiKey, preferPro = preferPro, forceRefresh = true)
-                        .take(4)
-                        .forEach { if (!tried.contains(it)) queue.addLast(it) }
-                    STATIC_MODERN_FALLBACKS.forEach { if (!tried.contains(it)) queue.addLast(it) }
+            if (code == 429) {
+                val isZeroLimit = resp.contains("limit: 0") || resp.contains("limit:0")
+                val cooldownMs = if (isZeroLimit) 1_800_000L else 45_000L
+                modelCooldownUntilMs[candidate] = System.currentTimeMillis() + cooldownMs
+                if (isZeroLimit) {
+                    quotaFailedFamilies.add(fam)
+                }
+                Log.w(TAG, "Model '$candidate' HTTP 429 (zeroLimit=$isZeroLimit) döndü, sonraki kotası açık modele geçiliyor...")
+            } else if (code == 404) {
+                modelCooldownUntilMs[candidate] = System.currentTimeMillis() + 3_600_000L
+                Log.w(TAG, "Model '$candidate' HTTP 404 döndü, sonraki güncel modele geçiliyor...")
+            }
+
+            if (shouldFallbackToAnotherModel(code, resp)) {
+                if (!expandedDiscovery) {
+                    expandedDiscovery = true
+                    discoverAvailableVisionModels(apiKey, preferPro = false, forceRefresh = true)
+                        .forEach { enqueueCandidate(it) }
+                    STATIC_DIVERSE_FALLBACKS.forEach { enqueueCandidate(it) }
                 }
                 continue
             }
 
-            // 401/403 (geçersiz anahtar), 429 (kota) veya -1 (ağ yok) -> anında döndür
+            // Gerçek API anahtarı hatası (400 API_KEY_INVALID / 401) veya internet kesintisi (-1)
             return Triple(code, resp, candidate)
         }
 
-        if (!firstTryDone) {
-            val fallback = STATIC_MODERN_FALLBACKS.first()
-            val (code, resp) = postJsonSingleModel(apiKey, fallback, body, timeoutMs)
-            return Triple(code, resp, fallback)
-        }
         return Triple(lastCode, lastResp, lastModel)
     }
 
     fun shortModelBadge(modelId: String): String {
         val clean = cleanModelId(modelId).removePrefix("gemini-")
-        return clean.removeSuffix("-preview").take(16)
+        return clean.removeSuffix("-preview").removeSuffix("-latest").take(16)
     }
 
     fun testApiKey(apiKey: String, model: String = "auto"): Triple<Boolean, String, String> {
         val trimmed = apiKey.trim()
         if (trimmed.length < 16) return Triple(false, "Geçersiz anahtar formatı", "")
-        val discovered = discoverAvailableVisionModels(trimmed, preferPro = model.contains("pro"), forceRefresh = true)
+        modelCooldownUntilMs.clear()
+        val discovered = discoverAvailableVisionModels(trimmed, preferPro = false, forceRefresh = true)
         val req = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK")))
+                put("parts", JSONArray().put(JSONObject().put("text", "OK")))
             }))
             put("generationConfig", JSONObject().apply {
-                put("maxOutputTokens", 128)
+                put("maxOutputTokens", 64)
                 put("temperature", 0.0)
             })
         }
-        val (code, resp, usedModel) = postJsonWithAutoFallback(trimmed, model, req, 9500)
-        val countNote = if (discovered.isNotEmpty()) " (${discovered.size} güncel model açık)" else ""
+        val (code, resp, usedModel) = postJsonWithAutoFallback(
+            apiKey = trimmed,
+            requestedModel = model,
+            body = req,
+            timeoutMs = 8000,
+            ignoreCooldown = true
+        )
+        val countNote = if (discovered.isNotEmpty()) " (${discovered.size} model tarandı)" else ""
+        val errDetail = extractApiErrorDetail(resp)
         return when {
-            code in 200..299 -> Triple(true, "Aktif Model: $usedModel$countNote", usedModel)
-            code == 401 || code == 403 -> Triple(false, "API Anahtarı geçersiz veya yetkisiz (HTTP $code)", "")
-            code == 404 -> Triple(false, "Model bulunamadı ($usedModel - HTTP 404)", "")
-            code == 429 -> Triple(false, "Kota sınırı aşıldı (HTTP 429 • $usedModel)", usedModel)
+            code in 200..299 -> Triple(true, "Çalışan Model: $usedModel$countNote", usedModel)
+            code == 400 && errDetail.lowercase().contains("api key") ->
+                Triple(false, "API Anahtarı geçersiz (HTTP 400)", "")
+            code == 401 || code == 403 ->
+                Triple(false, "API Anahtarı yetkisiz (HTTP $code): ${errDetail.take(90)}", "")
+            code == 429 -> {
+                val isZeroLimit = resp.contains("limit: 0") || resp.contains("limit:0")
+                val hint = if (isZeroLimit) {
+                    "Tüm modeller 'limit: 0' döndü — Google AI Studio projenizde ücretsiz katman kısıtlı (AI Studio -> Rate Limits / Billing kontrol edin)"
+                } else {
+                    "Tüm denenen modellerde anlık hız/kota sınırı dolu (1 dk bekleyip tekrar deneyin • son: $usedModel)"
+                }
+                Triple(false, hint, "")
+            }
+            code == 404 -> Triple(false, "Uyumlu model bulunamadı ($usedModel - HTTP 404)", "")
             code == -1 -> Triple(false, "Ağ hatası: $resp", "")
-            else -> Triple(false, "HTTP $code hatası ($usedModel)", "")
+            else -> Triple(false, "HTTP $code ($usedModel): ${errDetail.take(80)}", "")
         }
     }
 
@@ -634,7 +726,6 @@ object GeminiAiDirectorClient {
             val sb = StringBuilder()
             for (i in 0 until parts.length()) {
                 val part = parts.optJSONObject(i) ?: continue
-                // Gemini 3 / 2.5 Thinking modellerinde içsel düşünme (`thought: true`) parçasını atla
                 if (part.optBoolean("thought", false)) continue
                 part.optString("text", "").let { if (it.isNotEmpty()) sb.append(it) }
             }
@@ -695,13 +786,12 @@ Keep skin tones natural; neutralize green window casts; increase deconvStrength 
                 put("contents", JSONArray().put(JSONObject().put("parts", parts)))
                 put("generationConfig", JSONObject().apply {
                     put("temperature", 0.1)
-                    // Gemini 3 Thinking modelleri düşünme tokenlarını bütçeden kullandığı için 1024 şarttır
                     put("maxOutputTokens", 1024)
                     put("responseMimeType", "application/json")
                 })
             }
 
-            val (code, resp, usedModel) = postJsonWithAutoFallback(apiKey, model, body, 12500)
+            val (code, resp, usedModel) = postJsonWithAutoFallback(apiKey, model, body, 11000)
             if (code !in 200..299) {
                 Log.w(TAG, "Gemini photo analysis HTTP $code (model=$usedModel)")
                 return null
@@ -770,7 +860,7 @@ Return ONLY a strict JSON object with numeric fields in these safe ranges:
                 })
             }
 
-            val (code, resp, usedModel) = postJsonWithAutoFallback(apiKey, model, body, 12500)
+            val (code, resp, usedModel) = postJsonWithAutoFallback(apiKey, model, body, 11000)
             if (code !in 200..299) {
                 Log.w(TAG, "Gemini video analysis HTTP $code (model=$usedModel)")
                 return null

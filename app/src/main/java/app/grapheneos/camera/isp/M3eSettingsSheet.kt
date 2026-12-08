@@ -618,13 +618,58 @@ object M3eSettingsSheet {
                 setSingleLine(true)
             }
             val hintTv = TextView(activity).apply {
-                text = "'auto' seçiliyken hesabınızdaki en yeni Gemini 3 / 3.8 / 4 modeli /v1beta/models üzerinden canlı bulunur (404 hatası oluşmaz). Anahtarınız AndroidKeyStore AES-GCM ile şifrelenir."
+                text = "'auto' seçiliyken 404 veya ücretsiz katmanda 'limit:0 (429)' veren önizleme/pro modelleri otomatik atlayıp kotası açık en yeni Flash modelini bulur."
                 textSize = 11f
                 setTextColor(M3eTheme.TEXT_MUTED)
                 setPadding(0, M3eTheme.dp(activity, 8), 0, 0)
             }
+            val livePickBtn = TextView(activity).apply {
+                text = "Hesaptaki Tüm Açık Modelleri Listele & Seç"
+                textSize = 11.2f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(M3eTheme.ON_PRIMARY_CONTAINER)
+                background = M3eTheme.roundedRect(activity, M3eTheme.PRIMARY_CONTAINER, 12)
+                setPadding(M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 7), M3eTheme.dp(activity, 10), M3eTheme.dp(activity, 7))
+                setOnClickListener {
+                    val candidateKey = input.text.toString().trim()
+                    if (candidateKey.length < 16) {
+                        Toast.makeText(activity, "Önce API anahtarınızı kutuya girin.", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    Toast.makeText(activity, "Hesabınızdaki modeller getiriliyor...", Toast.LENGTH_SHORT).show()
+                    Thread {
+                        val models = GeminiAiDirectorClient.discoverAvailableVisionModels(
+                            apiKey = candidateKey,
+                            preferPro = false,
+                            forceRefresh = true
+                        )
+                        activity.runOnUiThread {
+                            if (models.isEmpty()) {
+                                Toast.makeText(activity, "Model listesi alınamadı (anahtar veya interneti kontrol edin).", Toast.LENGTH_LONG).show()
+                            } else {
+                                val items = (listOf("auto (Otomatik Kotası Açık En Yeni)") + models).toTypedArray()
+                                android.app.AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                    .setTitle("Hesabınızdaki Modeller (${models.size})")
+                                    .setItems(items) { _, which ->
+                                        val picked = if (which == 0) "auto" else models[which - 1]
+                                        modelInput.setText(picked)
+                                    }
+                                    .setNegativeButton("İptal", null)
+                                    .show()
+                            }
+                        }
+                    }.start()
+                }
+            }
             box.addView(keyLabelTv)
             box.addView(input)
+            box.addView(
+                livePickBtn,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = M3eTheme.dp(activity, 10)
+                }
+            )
             box.addView(hintTv)
 
             val keyDialog = android.app.AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -662,13 +707,19 @@ object M3eSettingsSheet {
             keyDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
                 val candidate = input.text.toString().trim()
                 val testModel = modelInput.text.toString().trim().ifEmpty { "auto" }
-                Toast.makeText(activity, "Güncel Gemini modelleri sorgulanıyor...", Toast.LENGTH_SHORT).show()
+                hintTv.text = "Kotası açık en yeni model test ediliyor..."
+                hintTv.setTextColor(M3eTheme.SWITCH_ACTIVE)
                 Thread {
                     val (ok, msg, resolvedModel) = GeminiAiDirectorClient.testApiKey(candidate, testModel)
                     activity.runOnUiThread {
-                        if (ok && resolvedModel.isNotEmpty() && testModel != "auto" && testModel != resolvedModel) {
-                            // Eski 404 veren model yazılıysa çalışan güncel modelle otomatik güncelle
+                        if (ok && resolvedModel.isNotEmpty()) {
+                            // Çalıştığı ve kotası açık olduğu doğrulanan modeli doğrudan kutuya yaz
                             modelInput.setText(resolvedModel)
+                            hintTv.text = "✓ Doğrulandı: $msg (Kaydet'e basarak etkinleştirin)"
+                            hintTv.setTextColor(M3eTheme.STABILITY_GOOD)
+                        } else {
+                            hintTv.text = "✕ $msg"
+                            hintTv.setTextColor(M3eTheme.VIDEO_RED)
                         }
                         Toast.makeText(activity, if (ok) "✓ $msg" else "✕ $msg", Toast.LENGTH_LONG).show()
                     }
