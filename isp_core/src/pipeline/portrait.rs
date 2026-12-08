@@ -664,17 +664,7 @@ pub fn enhance_pro_clarity_in_place(
     }
 
     let s2l = srgb_to_linear_lut();
-
-    #[inline(always)]
-    fn lin_to_srgb_255(v: f32) -> f32 {
-        let vc = v.clamp(0.0, 1.0);
-        let s = if vc <= 0.0031308 {
-            vc * 12.92
-        } else {
-            1.055 * vc.powf(1.0 / 2.4) - 0.055
-        };
-        (s * 255.0).clamp(0.0, 255.0)
-    }
+    let l2s = linear_to_srgb_lut();
 
     get_isp_pool().install(|| {
         // 1. 1/8 ölçekte hızlı sahne istatistikleri: Siyah tabanı (p01) + Sıcak iç mekan AWB tahmini + Yerel aydınlatma
@@ -1766,17 +1756,7 @@ pub fn enhance_true_detail_natural_skin_in_place(
     }
 
     let s2l = srgb_to_linear_lut();
-
-    #[inline(always)]
-    fn lin_to_srgb_255(v: f32) -> f32 {
-        let vc = v.clamp(0.0, 1.0);
-        let s = if vc <= 0.0031308 {
-            vc * 12.92
-        } else {
-            1.055 * vc.powf(1.0 / 2.4) - 0.055
-        };
-        (s * 255.0).clamp(0.0, 255.0)
-    }
+    let l2s = linear_to_srgb_lut();
 
     get_isp_pool().install(|| {
         // 1. 1/8 ölçekli sahne istatistikleri: 1.5 persentil siyah pusu + yerel aydınlatma haritası
@@ -2089,9 +2069,9 @@ pub fn enhance_pro_master_in_place(
                         + smooth_base[y1 * bw + x0] * (1.0 - tx) * ty
                         + smooth_base[y1 * bw + x1] * tx * ty;
 
-                    let mut lr = s2l[row[x * 4] as usize] * g_r;
+                    let lr = s2l[row[x * 4] as usize] * g_r;
                     let mut lg = s2l[row[x * 4 + 1] as usize] * g_g;
-                    let mut lb = s2l[row[x * 4 + 2] as usize] * g_b;
+                    let lb = s2l[row[x * 4 + 2] as usize] * g_b;
                     let mut yv = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
 
                     // Parlak pencere/lamba yeşil kanal taşmasını nötrle
